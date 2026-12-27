@@ -3,8 +3,8 @@ name: Nexus CI Verification
 on:
   workflow_dispatch:
     inputs:
-      run_docker_builds:
-        description: Build multi-arch Docker images (linux/amd64, linux/arm64) and run Trivy scan
+      run_runtime_matrix:
+        description: Build, Trivy-scan, and natively verify api + browser-worker on amd64 and arm64
         required: false
         type: boolean
         default: true
@@ -17,19 +17,140 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  verify:
-    name: Verify Pinned Nexus Submodule
+  quality-gates:
+    name: Static Gates & Coverage (Node 24)
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
-      - name: Check required submodule secret (fail-closed)
+      - name: Enforce trusted ref and required secret (fail-closed)
         env:
           NEXUS_SUBMODULE_SSH_KEY: ${{ secrets.NEXUS_SUBMODULE_SSH_KEY }}
+          GITHUB_REF: ${{ github.ref }}
         run: |
-          if [ -z "${NEXUS_SUBMODULE_SSH_KEY}" ]; then
-            echo "::error::Missing required secret NEXUS_SUBMODULE_SSH_KEY (read-only deploy key for Masih-Awam/Masih-Awam-Nexus)."
+          set -euo pipefail
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "status=FAIL reason=untrusted_ref"
             exit 1
           fi
+          if [ -z "${NEXUS_SUBMODULE_SSH_KEY}" ]; then
+            echo "status=FAIL reason=missing_NEXUS_SUBMODULE_SSH_KEY"
+            exit 1
+          fi
+          echo "status=PASS check=preflight"
+
+      - name: Checkout Hub metadata
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: false
+          persist-credentials: false
+
+      - name: Run log-leak canary check
+        run: |
+          chmod +x scripts/run-sanitized.sh
+          ./scripts/run-sanitized.sh --canary-test
+
+      - name: Checkout pinned private Nexus submodule
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Masih-Awam/Masih-Awam-Nexus
+          path: nexus
+          fetch-depth: 0
+          ssh-key: ${{ secrets.NEXUS_SUBMODULE_SSH_KEY }}
+          persist-credentials: false
+
+      - name: Detach submodule at exact gitlink SHA
+        run: |
+          set -euo pipefail
+          PINNED_SHA="$(git ls-tree HEAD nexus | awk '{print $3}')"
+          if [ -z "${PINNED_SHA}" ]; then
+            echo "status=FAIL reason=missing_submodule_gitlink"
+            exit 1
+          fi
+          ./scripts/run-sanitized.sh nexus-checkout -- git -C nexus checkout --detach "${PINNED_SHA}"
+          echo "pinned_nexus_sha=${PINNED_SHA}"
+
+      - name: Setup Node.js 24 (no public cache)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Install dependencies (deterministic root + web)
+        run: |
+          set -euo pipefail
+          ./scripts/run-sanitized.sh root-npm-ci -- npm --prefix nexus ci --no-audit --no-fund
+          ./scripts/run-sanitized.sh web-npm-ci -- npm --prefix nexus/web ci --no-audit --no-fund
+
+      - name: Strict dependency audits (zero findings at any severity)
+        run: |
+          set -euo pipefail
+          ./scripts/run-sanitized.sh root-audit -- npm --prefix nexus audit
+          ./scripts/run-sanitized.sh web-audit -- npm --prefix nexus/web audit
+
+      - name: Static checks and builds (sanitized)
+        run: |
+          set -euo pipefail
+          ./scripts/run-sanitized.sh root-typecheck -- npm --prefix nexus run typecheck
+          ./scripts/run-sanitized.sh root-lint -- npm --prefix nexus run lint
+          ./scripts/run-sanitized.sh web-lint -- npm --prefix nexus/web run lint
+          ./scripts/run-sanitized.sh root-build -- npm --prefix nexus run build
+          ./scripts/run-sanitized.sh web-build -- npm --prefix nexus/web run build
+
+      - name: Coverage suites (aggregate metrics only)
+        run: |
+          set -euo pipefail
+          ./scripts/run-sanitized.sh root-coverage -- npm --prefix nexus run test:coverage
+          ./scripts/run-sanitized.sh web-coverage -- npm --prefix nexus/web run test:coverage
+          python3 -c '
+          import re, pathlib
+          for label, path in [("root", "/tmp/nexus-private-logs/root-coverage.log"), ("web", "/tmp/nexus-private-logs/web-coverage.log")]:
+              text = pathlib.Path(path).read_text(errors="replace")
+              clean = re.sub(r"\x1b\[[0-9;]*m", "", text)
+              m = re.search(r"All files\s*\|\s*([0-9.]+)\s*\|\s*([0-9.]+)\s*\|\s*([0-9.]+)\s*\|\s*([0-9.]+)", clean)
+              if not m:
+                  print(f"coverage={label} status=FAIL reason=summary_not_found")
+                  raise SystemExit(1)
+              vals = [float(x) for x in m.groups()]
+              ok = all(v > 90.0 for v in vals)
+              print(f"coverage={label} stmts={vals[0]} branches={vals[1]} funcs={vals[2]} lines={vals[3]} pass={ok}")
+              if not ok:
+                  raise SystemExit(1)
+          '
+
+      - name: Purge private runner-local logs
+        if: always()
+        run: rm -rf /tmp/nexus-private-logs
+
+  runtime-matrix:
+    name: Native Build, Scan & Runtime (${{ matrix.arch }})
+    if: github.ref == 'refs/heads/main' && inputs.run_runtime_matrix
+    needs: quality-gates
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Enforce trusted ref and required secret (fail-closed)
+        env:
+          NEXUS_SUBMODULE_SSH_KEY: ${{ secrets.NEXUS_SUBMODULE_SSH_KEY }}
+          GITHUB_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "status=FAIL reason=untrusted_ref"
+            exit 1
+          fi
+          if [ -z "${NEXUS_SUBMODULE_SSH_KEY}" ]; then
+            echo "status=FAIL reason=missing_NEXUS_SUBMODULE_SSH_KEY"
+            exit 1
+          fi
+          echo "status=PASS check=preflight arch=${{ matrix.arch }}"
 
       - name: Checkout Hub metadata
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -46,97 +167,98 @@ jobs:
           ssh-key: ${{ secrets.NEXUS_SUBMODULE_SSH_KEY }}
           persist-credentials: false
 
-      - name: Checkout exact submodule gitlink SHA
+      - name: Detach submodule at exact gitlink SHA
         run: |
           set -euo pipefail
+          chmod +x scripts/run-sanitized.sh
           PINNED_SHA="$(git ls-tree HEAD nexus | awk '{print $3}')"
-          if [ -z "${PINNED_SHA}" ]; then
-            echo "::error::Unable to resolve pinned nexus submodule SHA from HEAD."
-            exit 1
-          fi
-          echo "Checking out pinned Nexus SHA: ${PINNED_SHA}"
-          git -C nexus checkout --detach "${PINNED_SHA}"
-          echo "PINNED_NEXUS_SHA=${PINNED_SHA}" >> "${GITHUB_ENV}"
+          ./scripts/run-sanitized.sh nexus-checkout -- git -C nexus checkout --detach "${PINNED_SHA}"
+          echo "pinned_nexus_sha=${PINNED_SHA} arch=${{ matrix.arch }}"
 
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: |
-            nexus/package-lock.json
-            nexus/web/package-lock.json
-
-      - name: Root install and quality gates
-        working-directory: nexus
-        run: |
-          set -euo pipefail
-          npm ci
-          npm audit --audit-level=high
-          npm run typecheck
-          npm run lint
-          npm run build
-          npm run test:coverage
-
-      - name: Web install and quality gates
-        working-directory: nexus/web
-        run: |
-          set -euo pipefail
-          npm ci
-          npm audit --audit-level=high
-          npm run lint
-          npm run build
-          npm run test:coverage
-
-      - name: Set up QEMU
-        if: ${{ inputs.run_docker_builds }}
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        with:
-          platforms: arm64
-
-      - name: Set up Docker Buildx
-        if: ${{ inputs.run_docker_builds }}
+      - name: Set up Docker Buildx (native, no QEMU)
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Build api image (multi-arch check)
-        if: ${{ inputs.run_docker_builds }}
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: nexus
-          target: api
-          platforms: linux/amd64,linux/arm64
-          push: false
-          cache-from: type=gha,scope=api
-          cache-to: type=gha,mode=max,scope=api
+      - name: Build local native api and browser-worker images (no public cache/provenance)
+        run: |
+          set -euo pipefail
+          ./scripts/run-sanitized.sh build-api-${{ matrix.arch }} -- \
+            docker buildx build --target api --platform "linux/${{ matrix.arch }}" \
+            --provenance=false --sbom=false --load -t "local/nexus-api:${{ matrix.arch }}" nexus
+          ./scripts/run-sanitized.sh build-worker-${{ matrix.arch }} -- \
+            docker buildx build --target browser-worker --platform "linux/${{ matrix.arch }}" \
+            --provenance=false --sbom=false --load -t "local/nexus-browser-worker:${{ matrix.arch }}" nexus
+          API_BYTES="$(docker image inspect --format '{{.Size}}' "local/nexus-api:${{ matrix.arch }}")"
+          WORKER_BYTES="$(docker image inspect --format '{{.Size}}' "local/nexus-browser-worker:${{ matrix.arch }}")"
+          echo "image_bytes arch=${{ matrix.arch }} api=${API_BYTES} browser_worker=${WORKER_BYTES}"
 
-      - name: Build browser-worker image (multi-arch check)
-        if: ${{ inputs.run_docker_builds }}
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: nexus
-          target: browser-worker
-          platforms: linux/amd64,linux/arm64
-          push: false
-          cache-from: type=gha,scope=browser-worker
-          cache-to: type=gha,mode=max,scope=browser-worker
+      - name: Trivy scan both targets (all severities, no ignore-unfixed, sanitized summary)
+        run: |
+          set -euo pipefail
+          for target in api browser-worker; do
+            IMG="local/nexus-${target}:${{ matrix.arch }}"
+            OUT="/tmp/nexus-private-logs/trivy-${target}-${{ matrix.arch }}.json"
+            ./scripts/run-sanitized.sh "trivy-${target}-${{ matrix.arch }}" -- \
+              docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+              aquasec/trivy:latest image --severity HIGH,CRITICAL --format json --output /dev/stdout "${IMG}"
+            cp "/tmp/nexus-private-logs/trivy-${target}-${{ matrix.arch }}.log" "${OUT}"
+            python3 -c '
+          import json, sys
+          target, arch, path = sys.argv[1], sys.argv[2], sys.argv[3]
+          d = json.load(open(path))
+          crit = fix_high = unfix_high = 0
+          for r in d.get("Results", []):
+              for v in r.get("Vulnerabilities") or []:
+                  sev = v.get("Severity")
+                  fixed = bool(v.get("FixedVersion"))
+                  if sev == "CRITICAL":
+                      crit += 1
+                  elif sev == "HIGH":
+                      if fixed:
+                          fix_high += 1
+                      else:
+                          unfix_high += 1
+          print(f"trivy target={target} arch={arch} critical={crit} fixable_high={fix_high} unfixed_high={unfix_high}")
+          if crit > 0 or fix_high > 0:
+              raise SystemExit(1)
+          ' "${target}" "${{ matrix.arch }}" "${OUT}"
+          done
 
-      - name: Build local amd64 images for Trivy scan
-        if: ${{ inputs.run_docker_builds }}
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: nexus
-          target: api
-          platforms: linux/amd64
-          load: true
-          tags: local/nexus-api:ci
-          cache-from: type=gha,scope=api
+      - name: Native runtime verification (argon2, sandboxed Chromium, Compose isolation)
+        run: |
+          set -euo pipefail
+          ./scripts/run-sanitized.sh runtime-argon2-${{ matrix.arch }} -- \
+            docker run --rm "local/nexus-api:${{ matrix.arch }}" node -e \
+            "import('@node-rs/argon2').then(async ({ hash, verify }) => { const h = await hash('nexus-ci-check'); if (!await verify(h, 'nexus-ci-check')) process.exit(1); })"
+          ./scripts/run-sanitized.sh runtime-chromium-${{ matrix.arch }} -- \
+            docker run --rm --cap-drop=ALL --security-opt no-new-privileges:true \
+            --security-opt "seccomp=$(pwd)/nexus/docker/chromium-seccomp.json" \
+            "local/nexus-browser-worker:${{ matrix.arch }}" node -e \
+            "import('playwright-core').then(async ({ chromium }) => { const b = await chromium.launch({ headless: true, chromiumSandbox: true, executablePath: '/usr/bin/chromium' }); const p = await b.newPage(); await p.setContent('<h1>ok</h1>'); if ((await p.textContent('h1')) !== 'ok') process.exit(1); await b.close(); })"
+          cat > /tmp/nexus-private-logs/ci.env <<'ENV'
+          POSTGRES_DB=masih_awam
+          POSTGRES_USER=nexus
+          POSTGRES_PASSWORD=ci-temp-pg-password
+          EGRESS_PROXY_USER=mawam
+          EGRESS_PROXY_PASS=ci-temp-proxy-pass
+          NEXUS_BROWSER_WORKER_TOKEN=ci-temp-worker-token-32bytes-min-ok
+          NEXUS_SECRET_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+          PUBLIC_ORIGIN=https://nexus.example.invalid
+          NEXUS_API_IMAGE=local/nexus-api:${{ matrix.arch }}
+          NEXUS_BROWSER_WORKER_IMAGE=local/nexus-browser-worker:${{ matrix.arch }}
+          ENV
+          chmod 600 /tmp/nexus-private-logs/ci.env
+          ./scripts/run-sanitized.sh compose-up-${{ matrix.arch }} -- \
+            docker compose -f nexus/compose.yaml --env-file /tmp/nexus-private-logs/ci.env -p nexus-ci up -d
+          ./scripts/run-sanitized.sh compose-ready-${{ matrix.arch }} -- \
+            bash -c 'for i in $(seq 1 30); do curl -sf http://127.0.0.1:3000/healthz/ready >/dev/null && exit 0; sleep 2; done; exit 1'
+          ./scripts/run-sanitized.sh compose-isolation-${{ matrix.arch }} -- \
+            docker compose -f nexus/compose.yaml --env-file /tmp/nexus-private-logs/ci.env -p nexus-ci exec -T browser-worker node -e \
+            "fetch('http://nexus:3000/healthz').then(r => process.exit(r.status === 403 ? 0 : 1)).catch(() => process.exit(1))"
+          ./scripts/run-sanitized.sh compose-down-${{ matrix.arch }} -- \
+            docker compose -f nexus/compose.yaml --env-file /tmp/nexus-private-logs/ci.env -p nexus-ci down -v --remove-orphans
 
-      - name: Scan api image with Trivy (no public artifact upload)
-        if: ${{ inputs.run_docker_builds }}
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: local/nexus-api:ci
-          format: table
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: "1"
+      - name: Cleanup stack and private logs
+        if: always()
+        run: |
+          docker compose -f nexus/compose.yaml -p nexus-ci down -v --remove-orphans >/dev/null 2>&1 || true
+          rm -rf /tmp/nexus-private-logs
