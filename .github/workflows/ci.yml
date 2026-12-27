@@ -1,0 +1,142 @@
+name: Nexus CI Verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_docker_builds:
+        description: Build multi-arch Docker images (linux/amd64, linux/arm64) and run Trivy scan
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nexus-ci-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify Pinned Nexus Submodule
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check required submodule secret (fail-closed)
+        env:
+          NEXUS_SUBMODULE_SSH_KEY: ${{ secrets.NEXUS_SUBMODULE_SSH_KEY }}
+        run: |
+          if [ -z "${NEXUS_SUBMODULE_SSH_KEY}" ]; then
+            echo "::error::Missing required secret NEXUS_SUBMODULE_SSH_KEY (read-only deploy key for Masih-Awam/Masih-Awam-Nexus)."
+            exit 1
+          fi
+
+      - name: Checkout Hub metadata
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: false
+          persist-credentials: false
+
+      - name: Checkout pinned private Nexus submodule
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Masih-Awam/Masih-Awam-Nexus
+          path: nexus
+          fetch-depth: 0
+          ssh-key: ${{ secrets.NEXUS_SUBMODULE_SSH_KEY }}
+          persist-credentials: false
+
+      - name: Checkout exact submodule gitlink SHA
+        run: |
+          set -euo pipefail
+          PINNED_SHA="$(git ls-tree HEAD nexus | awk '{print $3}')"
+          if [ -z "${PINNED_SHA}" ]; then
+            echo "::error::Unable to resolve pinned nexus submodule SHA from HEAD."
+            exit 1
+          fi
+          echo "Checking out pinned Nexus SHA: ${PINNED_SHA}"
+          git -C nexus checkout --detach "${PINNED_SHA}"
+          echo "PINNED_NEXUS_SHA=${PINNED_SHA}" >> "${GITHUB_ENV}"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: |
+            nexus/package-lock.json
+            nexus/web/package-lock.json
+
+      - name: Root install and quality gates
+        working-directory: nexus
+        run: |
+          set -euo pipefail
+          npm ci
+          npm audit --audit-level=high
+          npm run typecheck
+          npm run lint
+          npm run build
+          npm run test:coverage
+
+      - name: Web install and quality gates
+        working-directory: nexus/web
+        run: |
+          set -euo pipefail
+          npm ci
+          npm audit --audit-level=high
+          npm run lint
+          npm run build
+          npm run test:coverage
+
+      - name: Set up QEMU
+        if: ${{ inputs.run_docker_builds }}
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        if: ${{ inputs.run_docker_builds }}
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build api image (multi-arch check)
+        if: ${{ inputs.run_docker_builds }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: nexus
+          target: api
+          platforms: linux/amd64,linux/arm64
+          push: false
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,mode=max,scope=api
+
+      - name: Build browser-worker image (multi-arch check)
+        if: ${{ inputs.run_docker_builds }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: nexus
+          target: browser-worker
+          platforms: linux/amd64,linux/arm64
+          push: false
+          cache-from: type=gha,scope=browser-worker
+          cache-to: type=gha,mode=max,scope=browser-worker
+
+      - name: Build local amd64 images for Trivy scan
+        if: ${{ inputs.run_docker_builds }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: nexus
+          target: api
+          platforms: linux/amd64
+          load: true
+          tags: local/nexus-api:ci
+          cache-from: type=gha,scope=api
+
+      - name: Scan api image with Trivy (no public artifact upload)
+        if: ${{ inputs.run_docker_builds }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: local/nexus-api:ci
+          format: table
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"

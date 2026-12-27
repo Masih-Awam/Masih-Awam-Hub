@@ -1,0 +1,147 @@
+name: Nexus Private GHCR Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Immutable release tag (e.g. v0.1.0)
+        required: true
+        type: string
+      confirm_release:
+        description: Confirm explicit approval to publish multi-arch images to private GHCR
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nexus-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and Push Private GHCR Images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Validate release inputs and required secrets (fail-closed)
+        env:
+          CONFIRM_RELEASE: ${{ inputs.confirm_release }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          NEXUS_SUBMODULE_SSH_KEY: ${{ secrets.NEXUS_SUBMODULE_SSH_KEY }}
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "${CONFIRM_RELEASE}" != "true" ]; then
+            echo "::error::Release aborted: confirm_release must be true."
+            exit 1
+          fi
+          if ! echo "${RELEASE_TAG}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$'; then
+            echo "::error::Invalid release_tag format. Expected semver tag like v0.1.0."
+            exit 1
+          fi
+          if [ -z "${NEXUS_SUBMODULE_SSH_KEY}" ]; then
+            echo "::error::Missing required secret NEXUS_SUBMODULE_SSH_KEY."
+            exit 1
+          fi
+          if [ -z "${GHCR_TOKEN}" ]; then
+            echo "::error::Missing required secret GHCR_TOKEN (private GHCR write token)."
+            exit 1
+          fi
+
+      - name: Checkout Hub metadata
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: false
+          persist-credentials: false
+
+      - name: Checkout pinned private Nexus submodule
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Masih-Awam/Masih-Awam-Nexus
+          path: nexus
+          fetch-depth: 0
+          ssh-key: ${{ secrets.NEXUS_SUBMODULE_SSH_KEY }}
+          persist-credentials: false
+
+      - name: Checkout exact submodule gitlink SHA
+        run: |
+          set -euo pipefail
+          PINNED_SHA="$(git ls-tree HEAD nexus | awk '{print $3}')"
+          if [ -z "${PINNED_SHA}" ]; then
+            echo "::error::Unable to resolve pinned nexus submodule SHA from HEAD."
+            exit 1
+          fi
+          git -C nexus checkout --detach "${PINNED_SHA}"
+          echo "PINNED_NEXUS_SHA=${PINNED_SHA}" >> "${GITHUB_ENV}"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to private GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GHCR_TOKEN }}
+
+      - name: Build and push api image (multi-arch)
+        id: build_api
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: nexus
+          target: api
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/masih-awam/masih-awam-nexus-api:${{ inputs.release_tag }}
+            ghcr.io/masih-awam/masih-awam-nexus-api:sha-${{ env.PINNED_NEXUS_SHA }}
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,mode=max,scope=api
+
+      - name: Build and push browser-worker image (multi-arch)
+        id: build_worker
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: nexus
+          target: browser-worker
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/masih-awam/masih-awam-nexus-browser-worker:${{ inputs.release_tag }}
+            ghcr.io/masih-awam/masih-awam-nexus-browser-worker:sha-${{ env.PINNED_NEXUS_SHA }}
+          cache-from: type=gha,scope=browser-worker
+          cache-to: type=gha,mode=max,scope=browser-worker
+
+      - name: Print immutable digests (keep SBOM private)
+        env:
+          API_DIGEST: ${{ steps.build_api.outputs.digest }}
+          WORKER_DIGEST: ${{ steps.build_worker.outputs.digest }}
+        run: |
+          echo "api=ghcr.io/masih-awam/masih-awam-nexus-api@${API_DIGEST}"
+          echo "browser-worker=ghcr.io/masih-awam/masih-awam-nexus-browser-worker@${WORKER_DIGEST}"
+
+      - name: Scan published api image with Trivy (no public artifact upload)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ghcr.io/masih-awam/masih-awam-nexus-api@${{ steps.build_api.outputs.digest }}
+          format: table
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Scan published browser-worker image with Trivy (no public artifact upload)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ghcr.io/masih-awam/masih-awam-nexus-browser-worker@${{ steps.build_worker.outputs.digest }}
+          format: table
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
