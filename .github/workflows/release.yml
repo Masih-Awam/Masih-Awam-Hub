@@ -37,6 +37,10 @@ jobs:
     name: Validate Approval, Exact 3-Job CI Gate & Private GHCR
     if: github.ref == 'refs/heads/main'
     environment: nexus-release
+    permissions:
+      contents: read
+      actions: read
+      packages: read
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -89,7 +93,7 @@ jobs:
                   return json.load(r)
           runs = api_get(f"https://api.github.com/repos/Masih-Awam/Masih-Awam-Hub/actions/runs?head_sha={sha}&status=completed&per_page=50").get("workflow_runs", [])
           required_jobs = {
-              "Static Gates & Coverage (Node 24)",
+              "Static Gates & Tests (Node 24)",
               "Native Build, Scan & Runtime (amd64)",
               "Native Build, Scan & Runtime (arm64)",
           }
@@ -108,6 +112,7 @@ jobs:
           python3 - <<'PY' "${REGISTRY_TOKEN}" "${RELEASE_TAG}" "sha-${PINNED_SHA}"
           import json, sys, urllib.error, urllib.request
           token, rel_tag, sha_tag = sys.argv[1], sys.argv[2], sys.argv[3]
+          forbidden = {rel_tag, sha_tag, f"{sha_tag}-amd64", f"{sha_tag}-arm64"}
           pkgs = ["masih-awam-nexus-api", "masih-awam-nexus-browser-worker", "masih-awam-nexus-cli-worker"]
           def api_get(url):
               req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"})
@@ -129,8 +134,8 @@ jobs:
                       print(f"status=FAIL reason=version_lookup_invalid pkg={pkg}")
                       raise SystemExit(1)
                   for v in items:
-                      tags = v.get("metadata", {}).get("container", {}).get("tags", [])
-                      if rel_tag in tags or sha_tag in tags:
+                      tags = set(v.get("metadata", {}).get("container", {}).get("tags", []))
+                      if tags & forbidden:
                           print(f"status=FAIL reason=tag_already_exists pkg={pkg}")
                           raise SystemExit(1)
                   if len(items) < 100:
@@ -140,7 +145,7 @@ jobs:
           PY
 
   stage-and-scan:
-    name: Build, Scan & Stage Exact Digest (${{ matrix.arch }})
+    name: Build, Scan, Runtime-Verify & Stage (${{ matrix.arch }})
     if: github.ref == 'refs/heads/main'
     needs: preflight
     environment: nexus-release
@@ -176,30 +181,21 @@ jobs:
       - name: Detach submodule at exact gitlink SHA
         run: |
           set -euo pipefail
-          chmod +x scripts/run-sanitized.sh
+          chmod +x scripts/run-sanitized.sh scripts/verify-runtime.sh
           PINNED_SHA="$(git ls-tree HEAD nexus | awk '{print $3}')"
           ./scripts/run-sanitized.sh nexus-checkout -- git -C nexus checkout --detach "${PINNED_SHA}"
 
-      - name: Log in to private GHCR
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GHCR_TOKEN || github.token }}
-
-      - name: Build, Trivy-scan, verify, and stage exact images (zero build-push-action records)
+      - name: Build and Trivy-scan exact local images before staging
         run: |
           set -euo pipefail
-          STAGE_TAG="staging-${{ github.run_id }}-${{ matrix.arch }}"
           for target in api browser-worker cli-worker; do
             LOCAL_IMG="local/nexus-${target}:${{ matrix.arch }}"
-            STAGE_IMG="ghcr.io/${REGISTRY_ORG}/masih-awam-nexus-${target}:${STAGE_TAG}"
             ./scripts/run-sanitized.sh "stage-build-${target}-${{ matrix.arch }}" -- \
               docker buildx build --target "${target}" --platform "linux/${{ matrix.arch }}" \
               --provenance=false --sbom=false --load -t "${LOCAL_IMG}" nexus
             ./scripts/run-sanitized.sh "stage-trivy-${target}-${{ matrix.arch }}" -- \
               docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
-              "${TRIVY_IMAGE}" image --severity HIGH,CRITICAL --format json --output /dev/stdout "${LOCAL_IMG}"
+              "${TRIVY_IMAGE}" image --scanners vuln --severity HIGH,CRITICAL --format json --output /dev/stdout "${LOCAL_IMG}"
             python3 -c '
           import json, sys
           target, arch, path = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -220,10 +216,31 @@ jobs:
           if crit > 0 or fix_high > 0:
               raise SystemExit(1)
           ' "${target}" "${{ matrix.arch }}" "/tmp/nexus-private-logs/stage-trivy-${target}-${{ matrix.arch }}.log"
+          done
+
+      - name: Runtime-verify exact freshly built images before pushing
+        run: ./scripts/verify-runtime.sh "${{ matrix.arch }}"
+
+      - name: Log in to private GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GHCR_TOKEN || github.token }}
+
+      - name: Push verified per-arch images with immutable sha-arch tags (zero build-push-action records)
+        run: |
+          set -euo pipefail
+          PINNED_SHA="$(git ls-tree HEAD nexus | awk '{print $3}')"
+          for target in api browser-worker cli-worker; do
+            LOCAL_IMG="local/nexus-${target}:${{ matrix.arch }}"
+            STAGE_IMG="ghcr.io/${REGISTRY_ORG}/masih-awam-nexus-${target}:sha-${PINNED_SHA}-${{ matrix.arch }}"
             docker tag "${LOCAL_IMG}" "${STAGE_IMG}"
             ./scripts/run-sanitized.sh "stage-push-${target}-${{ matrix.arch }}" -- docker push "${STAGE_IMG}"
+            DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${STAGE_IMG}")"
+            echo "staged ${target}-${{ matrix.arch }}=${DIGEST}"
           done
-          echo "status=PASS check=staged_exact_digests arch=${{ matrix.arch }}"
+          echo "status=PASS check=staged_verified_digests arch=${{ matrix.arch }}"
 
       - name: Purge private logs
         if: always()
@@ -256,49 +273,80 @@ jobs:
       - name: Assemble and promote multi-arch manifests from exact staged digests (zero rebuild)
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
-          RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
           chmod +x scripts/run-sanitized.sh
           PINNED_SHA="$(git ls-tree HEAD nexus | awk '{print $3}')"
           for target in api browser-worker cli-worker; do
             REPO="ghcr.io/${REGISTRY_ORG}/masih-awam-nexus-${target}"
-            A_DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${REPO}:staging-${RUN_ID}-amd64")"
-            R_DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${REPO}:staging-${RUN_ID}-arm64")"
+            A_DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${REPO}:sha-${PINNED_SHA}-amd64")"
+            R_DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${REPO}:sha-${PINNED_SHA}-arm64")"
             ./scripts/run-sanitized.sh "promote-${target}" -- \
               docker buildx imagetools create \
                 -t "${REPO}:${RELEASE_TAG}" \
                 -t "${REPO}:sha-${PINNED_SHA}" \
                 "${REPO}@${A_DIGEST}" "${REPO}@${R_DIGEST}"
             M_DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${REPO}:${RELEASE_TAG}")"
-            echo "${target}=${REPO}@${M_DIGEST}"
+            echo "${target}=${REPO}@${M_DIGEST} (amd64=${A_DIGEST} arm64=${R_DIGEST})"
           done
 
-      - name: Cleanup temporary staging tags and private logs
+      - name: Purge private logs
         if: always()
+        run: rm -rf /tmp/nexus-private-logs
+
+  cleanup-on-failure:
+    name: Cleanup Orphaned Staging Tags on Failure
+    if: always() && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' && needs.publish.result != 'success'
+    needs: [preflight, stage-and-scan, publish]
+    environment: nexus-release
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Hub metadata
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: false
+          persist-credentials: false
+
+      - name: Remove orphaned sha-arch staging tags only (paginated)
         env:
           REGISTRY_TOKEN: ${{ secrets.GHCR_TOKEN || github.token }}
-          RUN_ID: ${{ github.run_id }}
         run: |
-          python3 - <<'PY' "${REGISTRY_TOKEN}" "${RUN_ID}" || true
-          import json, sys, urllib.request
-          token, run_id = sys.argv[1], sys.argv[2]
-          tags_to_drop = {f"staging-{run_id}-amd64", f"staging-{run_id}-arm64"}
+          set -euo pipefail
+          PINNED_SHA="$(git ls-tree HEAD nexus | awk '{print $3}')"
+          python3 - <<'PY' "${REGISTRY_TOKEN}" "${PINNED_SHA}"
+          import json, sys, urllib.error, urllib.request
+          token, sha = sys.argv[1], sys.argv[2]
+          tags_to_drop = {f"sha-{sha}-amd64", f"sha-{sha}-arm64"}
           for pkg in ["masih-awam-nexus-api", "masih-awam-nexus-browser-worker", "masih-awam-nexus-cli-worker"]:
-              req = urllib.request.Request(
-                  f"https://api.github.com/orgs/Masih-Awam/packages/container/{pkg}/versions?per_page=100",
-                  headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
-              )
-              with urllib.request.urlopen(req, timeout=20) as r:
-                  items = json.load(r)
-              for v in items:
-                  vtags = set(v.get("metadata", {}).get("container", {}).get("tags", []))
-                  if vtags and vtags.issubset(tags_to_drop):
-                      del_req = urllib.request.Request(
-                          f"https://api.github.com/orgs/Masih-Awam/packages/container/{pkg}/versions/{v['id']}",
-                          method="DELETE",
-                          headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
-                      )
-                      urllib.request.urlopen(del_req, timeout=20).close()
+              page = 1
+              while True:
+                  req = urllib.request.Request(
+                      f"https://api.github.com/orgs/Masih-Awam/packages/container/{pkg}/versions?per_page=100&page={page}",
+                      headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+                  )
+                  try:
+                      with urllib.request.urlopen(req, timeout=20) as r:
+                          items = json.load(r)
+                  except urllib.error.HTTPError as e:
+                      print(f"cleanup skip pkg={pkg} http={e.code}")
+                      break
+                  if not isinstance(items, list):
+                      break
+                  for v in items:
+                      vtags = set(v.get("metadata", {}).get("container", {}).get("tags", []))
+                      if vtags and vtags.issubset(tags_to_drop):
+                          del_req = urllib.request.Request(
+                              f"https://api.github.com/orgs/Masih-Awam/packages/container/{pkg}/versions/{v['id']}",
+                              method="DELETE",
+                              headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+                          )
+                          urllib.request.urlopen(del_req, timeout=20).close()
+                          print(f"cleanup deleted pkg={pkg} version_id={v['id']}")
+                  if len(items) < 100:
+                      break
+                  page += 1
           PY
-          rm -rf /tmp/nexus-private-logs

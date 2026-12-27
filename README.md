@@ -20,7 +20,7 @@ All GitHub Actions workflows in this repository are **manually triggered only** 
 | Workflow | Environment | Purpose |
 | --- | --- | --- |
 | `.github/workflows/ci.yml` | `nexus-ci` | Canary leak check, deterministic Node 24 root + `web/` `npm ci`, strict `npm audit`, `typecheck`, `lint`, `build`, `npm test` (critical-path testing policy), and **native** `ubuntu-24.04` (`amd64`) + `ubuntu-24.04-arm` (`arm64`) build, digest-pinned Trivy scan (`no ignore-unfixed`), `@node-rs/argon2`, sandboxed Chromium, `cli-worker`, and 5-service Compose isolation checks |
-| `.github/workflows/release.yml` | `nexus-release` | Fail-closed preflight (explicit approval, exact `expected_nexus_sha`, all 3 exact-Hub-SHA CI jobs `success`, all 3 GHCR packages exist as `private`, paginated no-overwrite check for release + SHA tags), native dual-arch build/scan/stage, and zero-rebuild manifest promotion via `imagetools create` |
+| `.github/workflows/release.yml` | `nexus-release` | Fail-closed preflight (explicit approval, exact `expected_nexus_sha`, all 3 exact-Hub-SHA CI jobs `success`, all 3 GHCR packages exist as `private`, paginated no-overwrite check for release + SHA + `sha-<arch>` tags), native dual-arch build/Trivy-scan/`verify-runtime.sh`/stage, zero-rebuild manifest promotion via `imagetools create` (preserving promoted child manifests), and paginated `cleanup-on-failure` job |
 
 ## Target Images (Private GHCR)
 
@@ -39,4 +39,5 @@ All three images are published digest-pinned (`@sha256:...`) to **private GHCR**
    - No registry token is needed for CI.
 2. **`nexus-release`** (deployment branch policy: `main` only + required reviewer):
    - Secret `NEXUS_SUBMODULE_SSH_KEY`: read-only SSH deploy key for `Masih-Awam/Masih-Awam-Nexus`.
-   - **GHCR publishing auth**: `release.yml` uses built-in `GITHUB_TOKEN` (`permissions: packages: write` on `stage-and-scan` and `publish` only) by default. If your org package visibility API requires a separate org-scoped token, set optional Environment secret `GHCR_TOKEN` (least-privilege `read:packages` + `write:packages`). Pre-create all 3 private GHCR packages with Actions write access for `Masih-Awam-Hub` so `release.yml` never fails closed on `404` or attempts to create a package from a public repo.
+   - **GHCR bootstrap (one-time before first release)**: GHCR creates packages on first push (**private by default**, never via a UI "create package" button). Push a non-proprietary `FROM scratch` `:bootstrap-placeholder` image to each of the 3 package names under `ghcr.io/masih-awam/`, verify all 3 show **Private** visibility, and grant `Masih-Awam/Masih-Awam-Hub` **Write** access under Package Settings → Manage Actions access. Do **not** link the packages to this public repository.
+   - **GHCR publishing auth**: `release.yml` uses built-in `GITHUB_TOKEN` (`permissions: { contents: read, actions: read, packages: read }` on `preflight`, and `packages: write` on `stage-and-scan`, `publish`, and `cleanup-on-failure`) by default. If your org package visibility API requires a separate org-scoped token, set optional Environment secret `GHCR_TOKEN` (least-privilege `read:packages` + `write:packages`).
