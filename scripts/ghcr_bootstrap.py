@@ -427,12 +427,7 @@ def main(argv=None, *, api_get=None, run_command=None, sleep=time.sleep, build_r
             if check.kind == "missing":
                 print("status=PASS check=package_missing_bootstrap_required")
             else:
-                print(
-                    "status=PASS check=private_package "
-                    f"version_tag_exists={str(state['version_tag_exists']).lower()} "
-                    f"sha_tag_exists={str(state['sha_tag_exists']).lower()} "
-                    "bootstrap_required=false"
-                )
+                print("status=PASS check=private_package")
             return 0
         if args.command == "bootstrap":
             token = token_from_env(args.token_env)
