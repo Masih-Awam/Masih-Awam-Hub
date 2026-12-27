@@ -6,35 +6,37 @@ CI/CD and container release orchestration repository for Masih Awam.
 
 - This repository is **public** and stores **no proprietary source code, prompts, internal schemas, credentials, SBOMs, or unredacted logs**.
 - Application source lives in the private [`Masih-Awam/Masih-Awam-Nexus`](https://github.com/Masih-Awam/Masih-Awam-Nexus) repository, referenced here strictly as a SHA-pinned git submodule (`nexus/`).
-- **Zero public caches, artifacts, provenance, or raw logs**:
-  - Docker `type=gha` caching and `setup-node` automatic caching are **disabled**.
-  - BuildKit `provenance: false` and `sbom: false` are enforced on all image builds.
+- **Zero public caches, build records, summaries, artifacts, provenance, or raw logs**:
+  - Docker `type=gha` caching and `setup-node` caching (`package-manager-cache: false`) are **disabled**.
+  - `DOCKER_BUILD_RECORD_UPLOAD=false`, `DOCKER_BUILD_SUMMARY=false`, `DOCKER_BUILD_NO_SUMMARY=true`, and `BUILDX_NO_DEFAULT_ATTESTATIONS=1` are set globally.
+  - `release.yml` uses sanitized Docker CLI (`imagetools create`) instead of `docker/build-push-action`.
   - No GitHub Actions artifacts or SARIF reports are uploaded from this repository.
-  - `scripts/run-sanitized.sh` captures raw command stdout/stderr in ephemeral runner-local `0600` files (`/tmp/nexus-private-logs/`, purged in `if: always()`) and emits only sanitized `step=<name> status=PASS|FAIL` and aggregate metrics. A `--canary-test` confirms synthetic markers never leak to public stdout.
+  - `scripts/run-sanitized.sh` captures raw output in ephemeral runner-local `0600` files (`/tmp/nexus-private-logs/`, purged in `if: always()`) and emits only sanitized `step=<name> status=PASS|FAIL` and aggregate metrics.
 
 ## Workflow Trigger Policy (`workflow_dispatch` Only)
 
-All GitHub Actions workflows in this repository are **manually triggered only** via `workflow_dispatch` and restricted to `refs/heads/main`:
+All GitHub Actions workflows in this repository are **manually triggered only** via `workflow_dispatch`, restricted to `refs/heads/main`, and gated behind protected GitHub Environments:
 
-- No `push`, `pull_request`, tag, release, or `schedule` triggers are enabled.
-- All GitHub Actions are pinned to immutable 40-character commit SHAs.
-- Run workflows only when explicitly approved for final verification or release.
-
-| Workflow | Purpose | Required Secrets |
+| Workflow | Environment | Purpose |
 | --- | --- | --- |
-| `.github/workflows/ci.yml` | Canary leak check, deterministic Node 24 root + `web/` `npm ci`, strict `npm audit` (any severity), `typecheck`, `lint`, `build`, `test:coverage` (>90% aggregate check), and **native** `ubuntu-24.04` (`amd64`) + `ubuntu-24.04-arm` (`arm64`) Docker build, full Trivy scan (no `ignore-unfixed`), `@node-rs/argon2`, sandboxed Chromium, and Compose isolation checks | `NEXUS_SUBMODULE_SSH_KEY` (read-only deploy key for `Masih-Awam-Nexus`) |
-| `.github/workflows/release.yml` | Fail-closed preflight (explicit approval, exact `expected_nexus_sha`, passing exact-Hub-SHA CI run, private GHCR visibility & no tag overwrite), pre-publish native dual-arch Trivy scans (fail on any `CRITICAL` or fixable `HIGH`), and digest-pinned multi-arch push to **private GHCR** | `NEXUS_SUBMODULE_SSH_KEY`, `GHCR_TOKEN` (private GHCR write token) |
+| `.github/workflows/ci.yml` | `nexus-ci` | Canary leak check, deterministic Node 24 root + `web/` `npm ci`, strict `npm audit`, `typecheck`, `lint`, `build`, `npm test` (critical-path testing policy), and **native** `ubuntu-24.04` (`amd64`) + `ubuntu-24.04-arm` (`arm64`) build, digest-pinned Trivy scan (`no ignore-unfixed`), `@node-rs/argon2`, sandboxed Chromium, `cli-worker`, and 5-service Compose isolation checks |
+| `.github/workflows/release.yml` | `nexus-release` | Fail-closed preflight (explicit approval, exact `expected_nexus_sha`, all 3 exact-Hub-SHA CI jobs `success`, all 3 GHCR packages exist as `private`, paginated no-overwrite check for release + SHA tags), native dual-arch build/scan/stage, and zero-rebuild manifest promotion via `imagetools create` |
 
 ## Target Images (Private GHCR)
 
 - `ghcr.io/masih-awam/masih-awam-nexus-api` (`linux/amd64`, `linux/arm64`)
 - `ghcr.io/masih-awam/masih-awam-nexus-browser-worker` (`linux/amd64`, `linux/arm64`)
+- `ghcr.io/masih-awam/masih-awam-nexus-cli-worker` (`linux/amd64`, `linux/arm64`)
 
-Both images are published digest-pinned (`@sha256:...`) to **private GHCR**. `linux/arm/v7` is not a supported release target.
+All three images are published digest-pinned (`@sha256:...`) to **private GHCR**. `linux/arm/v7` is not a supported release target.
 
-## Required Repository Secrets
+## Required Protected Environments & Secrets (Owner Setup)
 
-Do **not** provision secrets or dispatch workflows until security review approves the workflow commits:
+**Never store `NEXUS_SUBMODULE_SSH_KEY` as a repository-level secret.** Configure protected GitHub Environments restricted to branch `main` under **Settings → Environments**:
 
-1. `NEXUS_SUBMODULE_SSH_KEY`: read-only SSH deploy key authorized for `Masih-Awam/Masih-Awam-Nexus`.
-2. `GHCR_TOKEN`: token with `write:packages` scope authorized for the private `ghcr.io/masih-awam` packages (required only for `release.yml`).
+1. **`nexus-ci`** (deployment branch policy: `main` only):
+   - Secret `NEXUS_SUBMODULE_SSH_KEY`: read-only SSH deploy key for `Masih-Awam/Masih-Awam-Nexus`.
+   - No registry token is needed for CI.
+2. **`nexus-release`** (deployment branch policy: `main` only + required reviewer):
+   - Secret `NEXUS_SUBMODULE_SSH_KEY`: read-only SSH deploy key for `Masih-Awam/Masih-Awam-Nexus`.
+   - **GHCR publishing auth**: `release.yml` uses built-in `GITHUB_TOKEN` (`permissions: packages: write` on `stage-and-scan` and `publish` only) by default. If your org package visibility API requires a separate org-scoped token, set optional Environment secret `GHCR_TOKEN` (least-privilege `read:packages` + `write:packages`). Pre-create all 3 private GHCR packages with Actions write access for `Masih-Awam-Hub` so `release.yml` never fails closed on `404` or attempts to create a package from a public repo.

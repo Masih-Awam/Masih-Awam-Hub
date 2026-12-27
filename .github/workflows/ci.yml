@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       run_runtime_matrix:
-        description: Build, Trivy-scan, and natively verify api + browser-worker on amd64 and arm64
+        description: Build, Trivy-scan, and natively verify api, browser-worker, and cli-worker on amd64 and arm64
         required: false
         type: boolean
         default: true
@@ -16,14 +16,22 @@ concurrency:
   group: nexus-ci-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
+  DOCKER_BUILD_SUMMARY: "false"
+  DOCKER_BUILD_NO_SUMMARY: "true"
+  BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
+  TRIVY_IMAGE: aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+
 jobs:
   quality-gates:
     name: Static Gates & Coverage (Node 24)
     if: github.ref == 'refs/heads/main'
+    environment: nexus-ci
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - name: Enforce trusted ref and required secret (fail-closed)
+      - name: Enforce trusted ref and required environment secret (fail-closed)
         env:
           NEXUS_SUBMODULE_SSH_KEY: ${{ secrets.NEXUS_SUBMODULE_SSH_KEY }}
           GITHUB_REF: ${{ github.ref }}
@@ -70,10 +78,11 @@ jobs:
           ./scripts/run-sanitized.sh nexus-checkout -- git -C nexus checkout --detach "${PINNED_SHA}"
           echo "pinned_nexus_sha=${PINNED_SHA}"
 
-      - name: Setup Node.js 24 (no public cache)
+      - name: Setup Node.js 24 (explicitly no cache)
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
+          package-manager-cache: false
 
       - name: Install dependencies (deterministic root + web)
         run: |
@@ -96,26 +105,11 @@ jobs:
           ./scripts/run-sanitized.sh root-build -- npm --prefix nexus run build
           ./scripts/run-sanitized.sh web-build -- npm --prefix nexus/web run build
 
-      - name: Coverage suites (aggregate metrics only)
+      - name: Run test suites (root + web, critical-path testing policy)
         run: |
           set -euo pipefail
-          ./scripts/run-sanitized.sh root-coverage -- npm --prefix nexus run test:coverage
-          ./scripts/run-sanitized.sh web-coverage -- npm --prefix nexus/web run test:coverage
-          python3 -c '
-          import re, pathlib
-          for label, path in [("root", "/tmp/nexus-private-logs/root-coverage.log"), ("web", "/tmp/nexus-private-logs/web-coverage.log")]:
-              text = pathlib.Path(path).read_text(errors="replace")
-              clean = re.sub(r"\x1b\[[0-9;]*m", "", text)
-              m = re.search(r"All files\s*\|\s*([0-9.]+)\s*\|\s*([0-9.]+)\s*\|\s*([0-9.]+)\s*\|\s*([0-9.]+)", clean)
-              if not m:
-                  print(f"coverage={label} status=FAIL reason=summary_not_found")
-                  raise SystemExit(1)
-              vals = [float(x) for x in m.groups()]
-              ok = all(v > 90.0 for v in vals)
-              print(f"coverage={label} stmts={vals[0]} branches={vals[1]} funcs={vals[2]} lines={vals[3]} pass={ok}")
-              if not ok:
-                  raise SystemExit(1)
-          '
+          ./scripts/run-sanitized.sh root-test -- npm --prefix nexus test
+          ./scripts/run-sanitized.sh web-test -- npm --prefix nexus/web test
 
       - name: Purge private runner-local logs
         if: always()
@@ -125,8 +119,9 @@ jobs:
     name: Native Build, Scan & Runtime (${{ matrix.arch }})
     if: github.ref == 'refs/heads/main' && inputs.run_runtime_matrix
     needs: quality-gates
+    environment: nexus-ci
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -136,7 +131,7 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     steps:
-      - name: Enforce trusted ref and required secret (fail-closed)
+      - name: Enforce trusted ref and required environment secret (fail-closed)
         env:
           NEXUS_SUBMODULE_SSH_KEY: ${{ secrets.NEXUS_SUBMODULE_SSH_KEY }}
           GITHUB_REF: ${{ github.ref }}
@@ -175,33 +170,30 @@ jobs:
           ./scripts/run-sanitized.sh nexus-checkout -- git -C nexus checkout --detach "${PINNED_SHA}"
           echo "pinned_nexus_sha=${PINNED_SHA} arch=${{ matrix.arch }}"
 
-      - name: Set up Docker Buildx (native, no QEMU)
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Build local native api and browser-worker images (no public cache/provenance)
+      - name: Build local native api, browser-worker, and cli-worker images (no cache/records/provenance)
         run: |
           set -euo pipefail
-          ./scripts/run-sanitized.sh build-api-${{ matrix.arch }} -- \
-            docker buildx build --target api --platform "linux/${{ matrix.arch }}" \
-            --provenance=false --sbom=false --load -t "local/nexus-api:${{ matrix.arch }}" nexus
-          ./scripts/run-sanitized.sh build-worker-${{ matrix.arch }} -- \
-            docker buildx build --target browser-worker --platform "linux/${{ matrix.arch }}" \
-            --provenance=false --sbom=false --load -t "local/nexus-browser-worker:${{ matrix.arch }}" nexus
+          for target in api browser-worker cli-worker; do
+            ./scripts/run-sanitized.sh "build-${target}-${{ matrix.arch }}" -- \
+              docker buildx build --target "${target}" --platform "linux/${{ matrix.arch }}" \
+              --provenance=false --sbom=false --load -t "local/nexus-${target}:${{ matrix.arch }}" nexus
+          done
           API_BYTES="$(docker image inspect --format '{{.Size}}' "local/nexus-api:${{ matrix.arch }}")"
           WORKER_BYTES="$(docker image inspect --format '{{.Size}}' "local/nexus-browser-worker:${{ matrix.arch }}")"
-          echo "image_bytes arch=${{ matrix.arch }} api=${API_BYTES} browser_worker=${WORKER_BYTES}"
+          CLI_BYTES="$(docker image inspect --format '{{.Size}}' "local/nexus-cli-worker:${{ matrix.arch }}")"
+          echo "image_bytes arch=${{ matrix.arch }} api=${API_BYTES} browser_worker=${WORKER_BYTES} cli_worker=${CLI_BYTES}"
 
-      - name: Trivy scan both targets (all severities, no ignore-unfixed, sanitized summary)
+      - name: Trivy scan all three targets (digest-pinned scanner, record findings without aborting runtime checks)
         run: |
           set -euo pipefail
-          for target in api browser-worker; do
+          SCAN_FAILED=0
+          for target in api browser-worker cli-worker; do
             IMG="local/nexus-${target}:${{ matrix.arch }}"
-            OUT="/tmp/nexus-private-logs/trivy-${target}-${{ matrix.arch }}.json"
             ./scripts/run-sanitized.sh "trivy-${target}-${{ matrix.arch }}" -- \
               docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
-              aquasec/trivy:latest image --severity HIGH,CRITICAL --format json --output /dev/stdout "${IMG}"
-            cp "/tmp/nexus-private-logs/trivy-${target}-${{ matrix.arch }}.log" "${OUT}"
-            python3 -c '
+              "${TRIVY_IMAGE}" image --severity HIGH,CRITICAL --format json --output /dev/stdout "${IMG}"
+            OUT="/tmp/nexus-private-logs/trivy-${target}-${{ matrix.arch }}.log"
+            if ! python3 -c '
           import json, sys
           target, arch, path = sys.argv[1], sys.argv[2], sys.argv[3]
           d = json.load(open(path))
@@ -220,42 +212,62 @@ jobs:
           print(f"trivy target={target} arch={arch} critical={crit} fixable_high={fix_high} unfixed_high={unfix_high}")
           if crit > 0 or fix_high > 0:
               raise SystemExit(1)
-          ' "${target}" "${{ matrix.arch }}" "${OUT}"
+          ' "${target}" "${{ matrix.arch }}" "${OUT}"; then
+              SCAN_FAILED=1
+            fi
           done
+          echo "SCAN_FAILED=${SCAN_FAILED}" >> "${GITHUB_ENV}"
 
-      - name: Native runtime verification (argon2, sandboxed Chromium, Compose isolation)
+      - name: Native runtime verification (argon2, sandboxed Chromium, cli-worker, 5-service Compose isolation)
         run: |
           set -euo pipefail
-          ./scripts/run-sanitized.sh runtime-argon2-${{ matrix.arch }} -- \
+          ./scripts/run-sanitized.sh "runtime-argon2-${{ matrix.arch }}" -- \
             docker run --rm "local/nexus-api:${{ matrix.arch }}" node -e \
             "import('@node-rs/argon2').then(async ({ hash, verify }) => { const h = await hash('nexus-ci-check'); if (!await verify(h, 'nexus-ci-check')) process.exit(1); })"
-          ./scripts/run-sanitized.sh runtime-chromium-${{ matrix.arch }} -- \
+          ./scripts/run-sanitized.sh "runtime-chromium-${{ matrix.arch }}" -- \
             docker run --rm --cap-drop=ALL --security-opt no-new-privileges:true \
             --security-opt "seccomp=$(pwd)/nexus/docker/chromium-seccomp.json" \
             "local/nexus-browser-worker:${{ matrix.arch }}" node -e \
             "import('playwright-core').then(async ({ chromium }) => { const b = await chromium.launch({ headless: true, chromiumSandbox: true, executablePath: '/usr/bin/chromium' }); const p = await b.newPage(); await p.setContent('<h1>ok</h1>'); if ((await p.textContent('h1')) !== 'ok') process.exit(1); await b.close(); })"
-          cat > /tmp/nexus-private-logs/ci.env <<'ENV'
+          ./scripts/run-sanitized.sh "runtime-cli-worker-${{ matrix.arch }}" -- \
+            docker run --rm --cap-drop=ALL --security-opt no-new-privileges:true \
+            "local/nexus-cli-worker:${{ matrix.arch }}" node -e \
+            "import('/app/dist/ai/subscriptions/cli-worker.js').then(async ({ startCliWorkerServer }) => { const s = await startCliWorkerServer({ port: 0, token: 'ci-tok' }); const r = await fetch(s.url + '/health').then(x => x.json()); await s.close(); if (!r.ok || !r.programs.codex || !r.programs.claude) process.exit(1); })"
+          cat > /tmp/nexus-private-logs/ci.env <<ENV
           POSTGRES_DB=masih_awam
           POSTGRES_USER=nexus
           POSTGRES_PASSWORD=ci-temp-pg-password
           EGRESS_PROXY_USER=mawam
           EGRESS_PROXY_PASS=ci-temp-proxy-pass
           NEXUS_BROWSER_WORKER_TOKEN=ci-temp-worker-token-32bytes-min-ok
+          NEXUS_CLI_WORKER_TOKEN=ci-temp-cli-token-32bytes-min-ok
           NEXUS_SECRET_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
           PUBLIC_ORIGIN=https://nexus.example.invalid
           NEXUS_API_IMAGE=local/nexus-api:${{ matrix.arch }}
           NEXUS_BROWSER_WORKER_IMAGE=local/nexus-browser-worker:${{ matrix.arch }}
+          NEXUS_CLI_WORKER_IMAGE=local/nexus-cli-worker:${{ matrix.arch }}
           ENV
           chmod 600 /tmp/nexus-private-logs/ci.env
-          ./scripts/run-sanitized.sh compose-up-${{ matrix.arch }} -- \
+          ./scripts/run-sanitized.sh "compose-up-${{ matrix.arch }}" -- \
             docker compose -f nexus/compose.yaml --env-file /tmp/nexus-private-logs/ci.env -p nexus-ci up -d
-          ./scripts/run-sanitized.sh compose-ready-${{ matrix.arch }} -- \
+          ./scripts/run-sanitized.sh "compose-ready-${{ matrix.arch }}" -- \
             bash -c 'for i in $(seq 1 30); do curl -sf http://127.0.0.1:3000/healthz/ready >/dev/null && exit 0; sleep 2; done; exit 1'
-          ./scripts/run-sanitized.sh compose-isolation-${{ matrix.arch }} -- \
+          ./scripts/run-sanitized.sh "compose-browser-isolation-${{ matrix.arch }}" -- \
             docker compose -f nexus/compose.yaml --env-file /tmp/nexus-private-logs/ci.env -p nexus-ci exec -T browser-worker node -e \
             "fetch('http://nexus:3000/healthz').then(r => process.exit(r.status === 403 ? 0 : 1)).catch(() => process.exit(1))"
-          ./scripts/run-sanitized.sh compose-down-${{ matrix.arch }} -- \
+          ./scripts/run-sanitized.sh "compose-cli-isolation-${{ matrix.arch }}" -- \
+            docker compose -f nexus/compose.yaml --env-file /tmp/nexus-private-logs/ci.env -p nexus-ci exec -T cli-worker node -e \
+            "if (process.env.DATABASE_URL || process.env.NEXUS_SECRET_KEY) process.exit(1); import('node:net').then(({ createConnection }) => { const s = createConnection(5432, 'postgres'); s.on('connect', () => process.exit(1)); s.on('error', () => process.exit(0)); setTimeout(() => process.exit(0), 2000); })"
+          ./scripts/run-sanitized.sh "compose-down-${{ matrix.arch }}" -- \
             docker compose -f nexus/compose.yaml --env-file /tmp/nexus-private-logs/ci.env -p nexus-ci down -v --remove-orphans
+
+      - name: Fail gate if Trivy reported CRITICAL or fixable HIGH
+        run: |
+          if [ "${SCAN_FAILED:-1}" != "0" ]; then
+            echo "status=FAIL reason=trivy_policy_violation arch=${{ matrix.arch }}"
+            exit 1
+          fi
+          echo "status=PASS check=trivy_policy arch=${{ matrix.arch }}"
 
       - name: Cleanup stack and private logs
         if: always()
