@@ -41,6 +41,7 @@ jobs:
       tag: ${{ steps.version.outputs.tag }}
       pinned_sha: ${{ steps.pinned.outputs.sha }}
       resume: ${{ steps.registry.outputs.resume }}
+      bootstrap_required: ${{ steps.registry.outputs.bootstrap_required }}
     steps:
       - name: Enforce trusted ref, explicit approval, and environment secret
         env:
@@ -181,63 +182,31 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GHCR_TOKEN || github.token }}
 
-      - name: Verify private GHCR package, tag collisions, and recoverable partial state
+      - name: Inspect GHCR package, tags, and bootstrap requirement
         id: registry
         env:
           REGISTRY_TOKEN: ${{ secrets.GHCR_TOKEN || github.token }}
           VERSION: ${{ steps.version.outputs.version }}
           PINNED_SHA: ${{ steps.pinned.outputs.sha }}
+          NEXUS_STEP_PROFILE: structured
         run: |
           set -euo pipefail
           STATE_FILE="${RUNNER_TEMP}/nexus-release-meta/registry_state.txt"
-          python3 - "${REGISTRY_TOKEN}" "${VERSION}" "${PINNED_SHA}" "${STATE_FILE}" <<'PY'
-          import json, sys, urllib.error, urllib.request
-          token, version, pinned_sha, state_file = sys.argv[1:5]
-          headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
-          package = "masih-awam-nexus"
-          def get(url):
-              req = urllib.request.Request(url, headers=headers)
-              with urllib.request.urlopen(req, timeout=20) as response:
-                  return json.load(response)
-          try:
-              meta = get(f"https://api.github.com/orgs/Masih-Awam/packages/container/{package}")
-          except urllib.error.HTTPError as exc:
-              if exc.code == 404:
-                  print("status=FAIL reason=package_missing_bootstrap_required")
-              else:
-                  print(f"status=FAIL reason=package_unverifiable http={exc.code}")
-              raise SystemExit(1)
-          if meta.get("visibility") != "private":
-              print("status=FAIL reason=package_not_private")
-              raise SystemExit(1)
-          tags = set()
-          page = 1
-          while True:
-              items = get(f"https://api.github.com/orgs/Masih-Awam/packages/container/{package}/versions?per_page=100&page={page}")
-              if not isinstance(items, list):
-                  print("status=FAIL reason=version_lookup_invalid")
-                  raise SystemExit(1)
-              for item in items:
-                  tags.update(item.get("metadata", {}).get("container", {}).get("tags", []))
-              if len(items) < 100:
-                  break
-              page += 1
-          version_tag = f"v{version}"
-          sha_tag = f"sha-{pinned_sha}"
-          state = {
-              "version_tag_exists": version_tag in tags,
-              "sha_tag_exists": sha_tag in tags,
-              "amd64_staging_exists": f"{sha_tag}-amd64" in tags,
-              "arm64_staging_exists": f"{sha_tag}-arm64" in tags,
-          }
-          with open(state_file, "w", encoding="utf-8") as handle:
-              json.dump(state, handle)
-          print(f"status=PASS check=private_package version_tag_exists={state['version_tag_exists']} sha_tag_exists={state['sha_tag_exists']}")
-          PY
+          ./scripts/run-sanitized.sh ghcr-package-inspect -- \
+            python3 scripts/ghcr_bootstrap.py check \
+              --org "${REGISTRY_ORG}" \
+              --package "${PACKAGE}" \
+              --token-env REGISTRY_TOKEN \
+              --state-file "${STATE_FILE}" \
+              --version "${VERSION}" \
+              --pinned-sha "${PINNED_SHA}"
           RESUME="false"
+          BOOTSTRAP_REQUIRED="$(python3 -c 'import json,sys; print(str(json.load(open(sys.argv[1]))["bootstrap_required"]).lower())' "${STATE_FILE}")"
           V_EXISTS="$(python3 -c 'import json,sys; print(str(json.load(open(sys.argv[1]))["version_tag_exists"]).lower())' "${STATE_FILE}")"
           S_EXISTS="$(python3 -c 'import json,sys; print(str(json.load(open(sys.argv[1]))["sha_tag_exists"]).lower())' "${STATE_FILE}")"
-          if [ "${V_EXISTS}" = "true" ] && [ "${S_EXISTS}" = "true" ]; then
+          if [ "${BOOTSTRAP_REQUIRED}" = "true" ]; then
+            RESUME="false"
+          elif [ "${V_EXISTS}" = "true" ] && [ "${S_EXISTS}" = "true" ]; then
             REPO="ghcr.io/${REGISTRY_ORG}/${PACKAGE}"
             V_DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${REPO}:v${VERSION}" 2>/dev/null || true)"
             S_DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${REPO}:sha-${PINNED_SHA}" 2>/dev/null || true)"
@@ -252,15 +221,71 @@ jobs:
             exit 1
           fi
           echo "resume=${RESUME}" >> "${GITHUB_OUTPUT}"
+          echo "bootstrap_required=${BOOTSTRAP_REQUIRED}" >> "${GITHUB_OUTPUT}"
 
       - name: Purge preflight temporary metadata
         if: always()
         run: rm -rf /tmp/nexus-private-logs "${RUNNER_TEMP}/nexus-release-meta"
 
+  bootstrap:
+    name: Ensure Private GHCR Package (Bootstrap If Missing)
+    if: always() && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' && needs.preflight.outputs.bootstrap_required == 'true'
+    needs: preflight
+    environment: nexus-release
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout Hub metadata
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: false
+          persist-credentials: false
+
+      - name: Log in to GHCR for placeholder bootstrap
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GHCR_TOKEN || github.token }}
+
+      - name: Build and push harmless scratch placeholder to bootstrap tag
+        env:
+          NEXUS_STEP_PROFILE: structured
+          REGISTRY_TOKEN: ${{ secrets.GHCR_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          ./scripts/run-sanitized.sh ghcr-bootstrap-push -- \
+            python3 scripts/ghcr_bootstrap.py bootstrap \
+              --org "${REGISTRY_ORG}" \
+              --package "${PACKAGE}" \
+              --token-env REGISTRY_TOKEN \
+              --registry ghcr.io
+
+      - name: Verify package is private and accessible via authenticated API
+        env:
+          NEXUS_STEP_PROFILE: structured
+          REGISTRY_TOKEN: ${{ secrets.GHCR_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          ./scripts/run-sanitized.sh ghcr-bootstrap-verify -- \
+            python3 scripts/ghcr_bootstrap.py verify \
+              --org "${REGISTRY_ORG}" \
+              --package "${PACKAGE}" \
+              --token-env REGISTRY_TOKEN \
+              --require-tag bootstrap \
+              --only-tag bootstrap
+
+      - name: Purge bootstrap private logs
+        if: always()
+        run: rm -rf /tmp/nexus-private-logs
+
   stage-and-scan:
     name: Build, Scan, Runtime-Verify & Stage (${{ matrix.arch }})
-    if: github.ref == 'refs/heads/main' && needs.preflight.outputs.resume != 'true'
-    needs: preflight
+    if: always() && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' && needs.preflight.outputs.resume != 'true' && (needs.bootstrap.result == 'success' || needs.bootstrap.result == 'skipped')
+    needs: [preflight, bootstrap]
     environment: nexus-release
     permissions:
       contents: read
@@ -356,8 +381,8 @@ jobs:
 
   publish:
     name: Publish Immutable Version, Update Latest & Record Release
-    if: always() && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' && (needs.stage-and-scan.result == 'success' || needs.preflight.outputs.resume == 'true')
-    needs: [preflight, stage-and-scan]
+    if: always() && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' && (needs.bootstrap.result == 'success' || needs.bootstrap.result == 'skipped') && (needs.stage-and-scan.result == 'success' || needs.preflight.outputs.resume == 'true')
+    needs: [preflight, bootstrap, stage-and-scan]
     environment: nexus-release
     permissions:
       contents: write
@@ -451,8 +476,8 @@ jobs:
 
   cleanup-on-failure:
     name: Cleanup Orphaned Per-Arch Staging Tags on Failure
-    if: always() && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' && needs.publish.result != 'success' && needs.preflight.outputs.resume != 'true'
-    needs: [preflight, stage-and-scan, publish]
+    if: always() && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' && (needs.bootstrap.result == 'success' || needs.bootstrap.result == 'skipped') && needs.publish.result != 'success' && needs.preflight.outputs.resume != 'true'
+    needs: [preflight, bootstrap, stage-and-scan, publish]
     environment: nexus-release
     permissions:
       contents: read
