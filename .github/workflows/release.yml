@@ -98,6 +98,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           HUB_SHA: ${{ github.sha }}
+          NEXUS_STEP_PROFILE: structured
         run: |
           set -euo pipefail
           ./scripts/run-sanitized.sh exact-ci-gate -- python3 - "${GITHUB_TOKEN}" "${HUB_SHA}" <<'PY'
@@ -302,6 +303,9 @@ jobs:
           ./scripts/run-sanitized.sh nexus-checkout -- git -C nexus checkout --detach "${PINNED_SHA}"
 
       - name: Build one native Nexus image (no cache/records/provenance)
+        env:
+          NEXUS_STEP_PROFILE: docker-build
+          NEXUS_STEP_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           PINNED_SHA="${{ needs.preflight.outputs.pinned_sha }}"
@@ -318,31 +322,10 @@ jobs:
       - name: Trivy scan exact native image (fail on CRITICAL/fixable HIGH)
         run: |
           set -euo pipefail
-          IMG="local/nexus:${{ matrix.arch }}"
-          ./scripts/run-sanitized.sh "release-trivy-${{ matrix.arch }}" -- \
-            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
-            "${TRIVY_IMAGE}" image --scanners vuln --severity HIGH,CRITICAL --format json --output /dev/stdout "${IMG}"
-          python3 - "/tmp/nexus-private-logs/release-trivy-${{ matrix.arch }}.log" "${{ matrix.arch }}" <<'PY'
-          import json, sys
-          path, arch = sys.argv[1], sys.argv[2]
-          data = json.load(open(path))
-          critical = fixable_high = unfixed_high = 0
-          for result in data.get("Results", []):
-              for vuln in result.get("Vulnerabilities") or []:
-                  severity = vuln.get("Severity")
-                  if severity == "CRITICAL":
-                      critical += 1
-                  elif severity == "HIGH":
-                      if vuln.get("FixedVersion"):
-                          fixable_high += 1
-                      else:
-                          unfixed_high += 1
-          print(f"scan arch={arch} critical={critical} fixable_high={fixable_high} unfixed_high={unfixed_high}")
-          if critical > 0 or fixable_high > 0:
-              print(f"status=FAIL reason=trivy_policy_violation arch={arch}")
-              raise SystemExit(1)
-          print(f"status=PASS check=trivy_policy arch={arch}")
-          PY
+          python3 scripts/trivy_scan.py \
+            --step "release-trivy-${{ matrix.arch }}" \
+            --arch "${{ matrix.arch }}" \
+            --image "local/nexus:${{ matrix.arch }}"
 
       - name: Native runtime, identity, migration and backup verification
         run: ./scripts/verify-runtime.sh "${{ matrix.arch }}" nexus
@@ -355,6 +338,8 @@ jobs:
           password: ${{ secrets.GHCR_TOKEN || github.token }}
 
       - name: Push verified per-arch image with immutable staging tag
+        env:
+          NEXUS_STEP_PROFILE: registry
         run: |
           set -euo pipefail
           PINNED_SHA="${{ needs.preflight.outputs.pinned_sha }}"
@@ -396,6 +381,7 @@ jobs:
       - name: Publish version manifest without rebuilding, then update latest to same digest
         id: publish
         env:
+          NEXUS_STEP_PROFILE: registry
           VERSION: ${{ needs.preflight.outputs.version }}
           RESUME: ${{ needs.preflight.outputs.resume }}
           PINNED_SHA: ${{ needs.preflight.outputs.pinned_sha }}

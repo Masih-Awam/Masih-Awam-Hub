@@ -11,7 +11,8 @@ Public CI/CD and private container release orchestration for Masih Awam Nexus.
   - `DOCKER_BUILD_RECORD_UPLOAD=false`, `DOCKER_BUILD_SUMMARY=false`, `DOCKER_BUILD_NO_SUMMARY=true`, and `BUILDX_NO_DEFAULT_ATTESTATIONS=1` are set globally.
   - Release promotion uses sanitized Docker CLI (`imagetools create`) instead of `docker/build-push-action`.
   - No GitHub Actions artifacts or SARIF reports are uploaded.
-  - `scripts/run-sanitized.sh` captures raw output in ephemeral runner-local `0600` files (`/tmp/nexus-private-logs/`, purged in `if: always()`) and emits only sanitized `status=PASS|FAIL` and aggregate metrics.
+  - `scripts/run-sanitized.sh` captures raw output in ephemeral runner-local `0600` files (`/tmp/nexus-private-logs/`, purged in `if: always()`) and emits live lifecycle progress plus only explicitly allowlisted safe fields (tool/diagnostic identifiers, aggregate test/audit counts, Docker phases, and sanitized failure categories; source, paths, snippets, test names, and raw logs remain private and are never emitted).
+  - `scripts/trivy_scan.py` writes Trivy JSON directly to an isolated runner-local `0700` directory/report (`0600`), keeps scanner stderr/stdout separate, validates schema/target/severities/results (failing closed on missing/empty/malformed data), emits only aggregate policy counts and failure reasons, and removes the raw report on every exit path. Publicly uploaded artifacts/caches/raw reports remain zero.
 - Private Nexus logs, images, and source must never be copied into this public repository or public package registries.
 
 ## Authorization & Role Separation Policy

@@ -93,6 +93,8 @@ jobs:
           package-manager-cache: false
 
       - name: Install pinned Rust toolchain (composition only)
+        env:
+          NEXUS_STEP_PROFILE: generic
         run: |
           set -euo pipefail
           RUST_VERSION="$(sed -n 's/^channel = "\([^"]*\)"/\1/p' nexus/rust-toolchain.toml | head -n 1)"
@@ -100,37 +102,67 @@ jobs:
             echo "status=FAIL reason=unpinned_rust_toolchain"
             exit 1
           fi
-          rustup toolchain install "${RUST_VERSION}" --profile minimal --component rustfmt,clippy >/dev/null
+          ./scripts/run-sanitized.sh rust-toolchain-install -- \
+            rustup toolchain install "${RUST_VERSION}" --profile minimal --component rustfmt,clippy
           rustup default "${RUST_VERSION}"
           echo "rust_toolchain=${RUST_VERSION}"
           rustc --version
 
       - name: Install frontend dependencies deterministically
+        env:
+          NEXUS_STEP_PROFILE: web-npm-ci
         run: ./scripts/run-sanitized.sh web-npm-ci -- npm --prefix nexus/web ci --no-audit --no-fund
 
-      - name: Frontend audit, lint, build and tests
-        run: |
-          set -euo pipefail
-          ./scripts/run-sanitized.sh web-audit -- npm --prefix nexus/web audit
-          ./scripts/run-sanitized.sh web-lint -- npm --prefix nexus/web run lint
-          ./scripts/run-sanitized.sh web-build -- npm --prefix nexus/web run build
-          ./scripts/run-sanitized.sh web-test -- npm --prefix nexus/web test
+      - name: Frontend audit
+        env:
+          NEXUS_STEP_PROFILE: web-audit
+        run: ./scripts/run-sanitized.sh web-audit -- npm --prefix nexus/web audit --json
 
-      - name: Rust fmt, clippy (warnings denied), locked release build and tests
+      - name: Frontend lint
+        env:
+          NEXUS_STEP_PROFILE: web-lint
+        run: ./scripts/run-sanitized.sh web-lint -- npm --prefix nexus/web run lint
+
+      - name: Frontend build
+        env:
+          NEXUS_STEP_PROFILE: web-build
+        run: ./scripts/run-sanitized.sh web-build -- npm --prefix nexus/web run build
+
+      - name: Frontend tests
+        env:
+          NEXUS_STEP_PROFILE: web-test
+        run: ./scripts/run-sanitized.sh web-test -- npm --prefix nexus/web test
+
+      - name: Rust format check
+        env:
+          NEXUS_STEP_PROFILE: rust-fmt
+        run: ./scripts/run-sanitized.sh rust-fmt -- bash -c 'cd nexus && cargo fmt --all --check'
+
+      - name: Rust clippy (warnings denied)
+        env:
+          NEXUS_STEP_PROFILE: clippy
+        run: ./scripts/run-sanitized.sh rust-clippy -- bash -c 'cd nexus && cargo clippy --all-targets --locked --message-format=json -- -D warnings'
+
+      - name: Rust locked release build
+        env:
+          NEXUS_STEP_PROFILE: rust-build
+        run: ./scripts/run-sanitized.sh rust-build -- bash -c 'cd nexus && cargo build --release --locked --message-format=json'
+
+      - name: Rust tests
         env:
           TEST_DATABASE_URL: postgresql://nexus:ci-test-db-password@127.0.0.1:5432/masih_awam
-        run: |
-          set -euo pipefail
-          ./scripts/run-sanitized.sh rust-fmt -- bash -c 'cd nexus && cargo fmt --all --check'
-          ./scripts/run-sanitized.sh rust-clippy -- bash -c 'cd nexus && cargo clippy --all-targets --locked -- -D warnings'
-          ./scripts/run-sanitized.sh rust-build -- bash -c 'cd nexus && cargo build --release --locked'
-          ./scripts/run-sanitized.sh rust-test -- bash -c 'cd nexus && cargo test --locked -- --test-threads=1'
+          NEXUS_STEP_PROFILE: rust-test
+        run: ./scripts/run-sanitized.sh rust-test -- bash -c 'cd nexus && cargo test --locked -- --test-threads=1'
+
+      - name: Install cargo-audit
+        env:
+          NEXUS_STEP_PROFILE: cargo-install
+        run: ./scripts/run-sanitized.sh cargo-audit-install -- cargo install cargo-audit --version 0.23.0 --locked
 
       - name: Rust dependency security audit (locked)
-        run: |
-          set -euo pipefail
-          ./scripts/run-sanitized.sh cargo-audit-install -- cargo install cargo-audit --version 0.23.0 --locked
-          ./scripts/run-sanitized.sh rust-audit -- bash -c 'cd nexus && cargo audit'
+        env:
+          NEXUS_STEP_PROFILE: cargo-audit
+        run: ./scripts/run-sanitized.sh rust-audit -- bash -c 'cd nexus && cargo audit --json'
 
       - name: Purge private runner-local logs
         if: always()
@@ -196,6 +228,9 @@ jobs:
           echo "pinned_nexus_sha=${PINNED_SHA} arch=${{ matrix.arch }}"
 
       - name: Build one native Nexus image (no cache/records/provenance)
+        env:
+          NEXUS_STEP_PROFILE: docker-build
+          NEXUS_STEP_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           PINNED_SHA="$(git ls-tree HEAD nexus | awk '{print $3}')"
@@ -211,32 +246,10 @@ jobs:
       - name: Trivy scan exact native image (fixable HIGH/CRITICAL policy)
         run: |
           set -euo pipefail
-          IMG="local/nexus:${{ matrix.arch }}"
-          ./scripts/run-sanitized.sh "trivy-${{ matrix.arch }}" -- \
-            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
-            "${TRIVY_IMAGE}" image --scanners vuln --severity HIGH,CRITICAL --format json --output /dev/stdout "${IMG}"
-          OUT="/tmp/nexus-private-logs/trivy-${{ matrix.arch }}.log"
-          python3 - "${OUT}" "${{ matrix.arch }}" <<'PY'
-          import json, sys
-          path, arch = sys.argv[1], sys.argv[2]
-          data = json.load(open(path))
-          critical = fixable_high = unfixed_high = 0
-          for result in data.get("Results", []):
-              for vuln in result.get("Vulnerabilities") or []:
-                  severity = vuln.get("Severity")
-                  if severity == "CRITICAL":
-                      critical += 1
-                  elif severity == "HIGH":
-                      if vuln.get("FixedVersion"):
-                          fixable_high += 1
-                      else:
-                          unfixed_high += 1
-          print(f"scan arch={arch} critical={critical} fixable_high={fixable_high} unfixed_high={unfixed_high}")
-          if critical > 0 or fixable_high > 0:
-              print(f"status=FAIL reason=trivy_policy_violation arch={arch}")
-              raise SystemExit(1)
-          print(f"status=PASS check=trivy_policy arch={arch}")
-          PY
+          python3 scripts/trivy_scan.py \
+            --step "trivy-${{ matrix.arch }}" \
+            --arch "${{ matrix.arch }}" \
+            --image "local/nexus:${{ matrix.arch }}"
 
       - name: Native container identity, DB migration, legacy fixture and backup smoke
         run: ./scripts/verify-runtime.sh "${{ matrix.arch }}" nexus
