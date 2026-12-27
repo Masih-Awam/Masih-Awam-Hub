@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Private GHCR package inspection, safe first-release bootstrap, and verification.
+"""Named-package GHCR inspection, safe first-release bootstrap, and verification.
 
-Only an authenticated API-confirmed missing package can be bootstrapped with a
-harmless non-proprietary FROM scratch placeholder tagged `bootstrap`. Existing
-public packages, denied/unverifiable access, and races fail closed without
-changing visibility or publishing proprietary content.
+A direct named-package 404 is treated only as a bootstrap candidate: it cannot
+prove that a hidden package or tag does not exist. Only a harmless non-proprietary
+FROM scratch placeholder tagged `bootstrap` may be attempted for that candidate.
+Registry authorization is authoritative for write access, and the direct
+named-package API must confirm private visibility plus accessible versions/tags
+before any actual Nexus image is built or pushed. No org-wide package listing is
+required.
 """
 
 import argparse
@@ -50,7 +53,13 @@ class PackageCheck:
 
     @property
     def bootstrap_required(self):
-        return self.kind == "missing"
+        return self.kind == "bootstrap_candidate"
+
+
+def reason_with_http(reason, status):
+    if isinstance(status, int) and not isinstance(status, bool):
+        return f"{reason}_http_{status}"
+    return reason
 
 
 def github_get(url, token, timeout=20):
@@ -80,14 +89,18 @@ def github_get(url, token, timeout=20):
 
 def classify_failure(response, default_reason):
     if response.status == 401:
-        return PackageCheck("auth_failed", "package_auth_failed")
+        return PackageCheck("auth_failed", reason_with_http("package_auth_failed", response.status))
     if response.status == 403:
         if response.rate_limited:
-            return PackageCheck("unverifiable", "package_api_rate_limited")
-        return PackageCheck("access_denied", "package_access_denied")
+            return PackageCheck(
+                "unverifiable", reason_with_http("package_api_rate_limited", response.status)
+            )
+        return PackageCheck(
+            "access_denied", reason_with_http("package_access_denied", response.status)
+        )
     if response.status is None:
         return PackageCheck("unverifiable", "package_api_unreachable")
-    return PackageCheck("unverifiable", default_reason)
+    return PackageCheck("unverifiable", reason_with_http(default_reason, response.status))
 
 
 def package_base_url(api_base, org, package):
@@ -106,51 +119,35 @@ def fetch_versions(api_get, api_base, org, package, token):
         if not isinstance(response.data, list) or any(
             not isinstance(item, dict) for item in response.data
         ):
-            return PackageCheck("unverifiable", "package_versions_invalid"), []
+            return PackageCheck(
+                "unverifiable", reason_with_http("package_versions_invalid", response.status)
+            ), []
         versions.extend(response.data)
         if len(response.data) < 100:
             return None, versions
-    return PackageCheck("unverifiable", "package_versions_pagination_limit"), []
+    return PackageCheck(
+        "unverifiable", reason_with_http("package_versions_pagination_limit", response.status)
+    ), []
 
 
 def existing_package_check(api_get, api_base, org, package, token, meta):
+    invalid = reason_with_http("package_metadata_invalid", 200)
     if not isinstance(meta, dict):
-        return PackageCheck("unverifiable", "package_metadata_invalid")
+        return PackageCheck("unverifiable", invalid)
     name = meta.get("name")
     if not isinstance(name, str) or name.lower() != package.lower():
-        return PackageCheck("unverifiable", "package_metadata_invalid")
+        return PackageCheck("unverifiable", invalid)
     visibility = meta.get("visibility")
     if not isinstance(visibility, str):
-        return PackageCheck("unverifiable", "package_metadata_invalid")
+        return PackageCheck("unverifiable", invalid)
     if visibility != "private":
-        return PackageCheck("existing_public", "package_not_private", visibility)
+        return PackageCheck(
+            "existing_public", reason_with_http("package_not_private", 200), visibility
+        )
     error, versions = fetch_versions(api_get, api_base, org, package, token)
     if error is not None:
         return error
     return PackageCheck("existing_private", None, "private", versions)
-
-
-def list_org_packages(api_get, api_base, org, token, package):
-    quoted_org = urllib.parse.quote(org, safe="")
-    for page in range(1, 101):
-        url = (
-            f"{api_base.rstrip('/')}/orgs/{quoted_org}/packages"
-            f"?package_type=container&per_page=100&page={page}"
-        )
-        response = api_get(url, token)
-        if response.status != 200:
-            return classify_failure(response, "package_list_unverifiable"), False
-        if not isinstance(response.data, list) or any(
-            not isinstance(item, dict) for item in response.data
-        ):
-            return PackageCheck("unverifiable", "package_list_invalid"), False
-        for item in response.data:
-            name = item.get("name")
-            if isinstance(name, str) and name.lower() == package.lower():
-                return None, True
-        if len(response.data) < 100:
-            return None, False
-    return PackageCheck("unverifiable", "package_list_pagination_limit"), False
 
 
 def inspect_package(api_get, api_base, org, package, token):
@@ -159,20 +156,9 @@ def inspect_package(api_get, api_base, org, package, token):
         return existing_package_check(
             api_get, api_base, org, package, token, response.data
         )
-    if response.status != 404:
-        return classify_failure(response, "package_api_error")
-
-    list_error, found = list_org_packages(api_get, api_base, org, token, package)
-    if list_error is not None:
-        return list_error
-    if found:
-        retry = api_get(package_base_url(api_base, org, package), token)
-        if retry.status == 200:
-            return existing_package_check(
-                api_get, api_base, org, package, token, retry.data
-            )
-        return classify_failure(retry, "package_lookup_unverifiable")
-    return PackageCheck("missing", "package_missing")
+    if response.status == 404:
+        return PackageCheck("bootstrap_candidate", "package_lookup_http_404")
+    return classify_failure(response, "package_api_error")
 
 
 def extract_tags(versions):
@@ -208,9 +194,10 @@ def build_state(check, version, pinned_sha):
             raise OperationFailed("package_versions_invalid") from None
     sha_tag = f"sha-{pinned_sha}"
     return {
-        "package_exists": check.kind != "missing",
+        "package_exists": check.kind == "existing_private",
         "visibility": check.visibility,
-        "bootstrap_required": check.kind == "missing",
+        "bootstrap_required": check.kind == "bootstrap_candidate",
+        "lookup_http_status": 200 if check.kind == "existing_private" else 404,
         "version_tag_exists": f"v{version}" in tags,
         "sha_tag_exists": sha_tag in tags,
         "amd64_staging_exists": f"{sha_tag}-amd64" in tags,
@@ -277,8 +264,8 @@ def bootstrap_placeholder(
     if check.kind == "existing_private":
         raise OperationFailed("bootstrap_race_retry_required")
     if check.kind == "existing_public":
-        raise OperationFailed("package_not_private")
-    if check.kind != "missing":
+        raise OperationFailed(check.reason or "package_not_private_http_200")
+    if check.kind != "bootstrap_candidate":
         raise OperationFailed(check.reason or "package_unverifiable")
 
     image = f"{registry}/{org}/{package}:{BOOTSTRAP_TAG}"
@@ -301,22 +288,39 @@ def bootstrap_placeholder(
         rc, _output = run_command(build_command)
         if rc != 0:
             raise OperationFailed("bootstrap_build_failed")
+
+        # Recheck immediately before registry push so a newly visible package,
+        # public visibility, or a known existing bootstrap/release tag cannot
+        # be overwritten by the placeholder attempt.
+        recheck = inspect_package(api_get, api_base, org, package, token)
+        if recheck.kind == "existing_private":
+            raise OperationFailed("bootstrap_race_retry_required")
+        if recheck.kind == "existing_public":
+            raise OperationFailed(recheck.reason or "package_not_private_http_200")
+        if recheck.kind != "bootstrap_candidate":
+            raise OperationFailed(recheck.reason or "package_unverifiable")
+
+        inspect_tag_command = ["docker", "buildx", "imagetools", "inspect", image]
+        rc, _output = run_command(inspect_tag_command)
+        if rc == 0:
+            raise OperationFailed("bootstrap_tag_already_exists")
+
         push_command = ["docker", "push", image]
         rc, output = run_command(push_command)
         if rc != 0:
             after = inspect_package(api_get, api_base, org, package, token)
             if after.kind == "existing_public":
-                raise OperationFailed("package_not_private")
+                raise OperationFailed(after.reason or "package_not_private_http_200")
             if after.kind == "existing_private":
                 raise OperationFailed("bootstrap_race_retry_required")
-            if after.kind == "access_denied":
-                raise OperationFailed("package_access_denied")
-            if after.kind == "auth_failed":
-                raise OperationFailed("package_auth_failed")
-            if after.kind == "missing" and re.search(
+            if after.kind in ("access_denied", "auth_failed"):
+                raise OperationFailed(after.reason or "package_access_denied")
+            if after.kind == "bootstrap_candidate" and re.search(
                 r"denied|unauthorized|authentication required", output or "", re.IGNORECASE
             ):
                 raise OperationFailed("package_access_denied")
+            if after.kind == "unverifiable":
+                raise OperationFailed(after.reason or "bootstrap_verification_failed")
             raise OperationFailed("bootstrap_push_failed")
     finally:
         shutil.rmtree(context, ignore_errors=True)
@@ -357,13 +361,13 @@ def verify_package(
             else:
                 return "private_package_verified"
         elif check.kind == "existing_public":
-            raise OperationFailed("package_not_private")
+            raise OperationFailed(check.reason or "package_not_private_http_200")
         elif check.kind == "access_denied":
-            raise OperationFailed("package_access_denied")
+            raise OperationFailed(check.reason or "package_access_denied")
         elif check.kind == "auth_failed":
-            raise OperationFailed("package_auth_failed")
-        elif check.kind == "missing":
-            last_reason = "bootstrap_verification_failed"
+            raise OperationFailed(check.reason or "package_auth_failed")
+        elif check.kind == "bootstrap_candidate":
+            last_reason = check.reason or "package_lookup_http_404"
         else:
             last_reason = check.reason or "package_unverifiable"
         if attempt < retries and retry_delay > 0:
@@ -419,13 +423,13 @@ def main(argv=None, *, api_get=None, run_command=None, sleep=time.sleep, build_r
         if args.command == "check":
             token = token_from_env(args.token_env)
             check = inspect_package(api_get, args.api_base, args.org, args.package, token)
-            if check.kind not in ("existing_private", "missing"):
+            if check.kind not in ("existing_private", "bootstrap_candidate"):
                 print(f"status=FAIL reason={check.reason or 'package_unverifiable'}")
                 return 1
             state = build_state(check, args.version, args.pinned_sha)
             write_state_file(args.state_file, state)
-            if check.kind == "missing":
-                print("status=PASS check=package_missing_bootstrap_required")
+            if check.kind == "bootstrap_candidate":
+                print("status=PASS check=package_lookup_http_404_bootstrap_candidate")
             else:
                 print("status=PASS check=private_package")
             return 0
