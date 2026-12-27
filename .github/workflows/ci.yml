@@ -108,6 +108,9 @@ jobs:
       - name: Run test suites (root + web, critical-path testing policy)
         run: |
           set -euo pipefail
+          if [ -x /usr/bin/google-chrome ]; then
+            export CHROMIUM_PATH=/usr/bin/google-chrome
+          fi
           ./scripts/run-sanitized.sh root-test -- npm --prefix nexus test
           ./scripts/run-sanitized.sh web-test -- npm --prefix nexus/web test
 
