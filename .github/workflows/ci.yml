@@ -92,11 +92,17 @@ jobs:
           node-version: "24"
           package-manager-cache: false
 
-      - name: Install Rust stable toolchain (composition only)
+      - name: Install pinned Rust toolchain (composition only)
         run: |
           set -euo pipefail
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy >/dev/null
-          rustup default stable
+          RUST_VERSION="$(sed -n 's/^channel = "\([^"]*\)"/\1/p' nexus/rust-toolchain.toml | head -n 1)"
+          if [ -z "${RUST_VERSION}" ] || [ "${RUST_VERSION}" = "stable" ]; then
+            echo "status=FAIL reason=unpinned_rust_toolchain"
+            exit 1
+          fi
+          rustup toolchain install "${RUST_VERSION}" --profile minimal --component rustfmt,clippy >/dev/null
+          rustup default "${RUST_VERSION}"
+          echo "rust_toolchain=${RUST_VERSION}"
           rustc --version
 
       - name: Install frontend dependencies deterministically
