@@ -37,6 +37,172 @@ class OperationFailed(Exception):
         self.reason = reason
 
 
+@dataclass(frozen=True)
+class RegistryDiagnostic:
+    category: str
+    http_status: int | None = None
+
+    def reason(self, prefix="bootstrap_push_failed", inspect_fallback=False):
+        category = f"inspect_{self.category}" if inspect_fallback else self.category
+        reason = f"{prefix}_{category}"
+        if self.http_status is not None:
+            reason += f"_http_{self.http_status}"
+        return reason
+
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+HTTP_STATUS_PATTERNS = (
+    re.compile(
+        r"\bHTTP(?:/\d(?:\.\d)?)?(?:\s+status)?\s*[:=]?\s*([45]\d{2})\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r'"(?:status|statusCode|status_code)"\s*:\s*([45]\d{2})\b',
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:status\s*code|statusCode|status_code|response\s+status|"
+        r"unexpected\s+status|error\s+status|status)\s*[:=]?\s*([45]\d{2})\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b([45]\d{2})\s+(?:Bad Request|Unauthorized|Forbidden|Not Found|"
+        r"Method Not Allowed|Request Timeout|Conflict|Payload Too Large|"
+        r"Unprocessable Entity|Too Many Requests|Internal Server Error|"
+        r"Not Implemented|Bad Gateway|Service Unavailable|Gateway Timeout|"
+        r"Insufficient Storage)\b",
+        re.IGNORECASE,
+    ),
+)
+OCI_ERROR_CODES_RE = re.compile(
+    r"\b(?:DENIED|UNAUTHORIZED|UNSUPPORTED|MANIFEST_INVALID|MANIFEST_UNKNOWN|"
+    r"NAME_INVALID|NAME_UNKNOWN|BLOB_UPLOAD_INVALID|BLOB_UPLOAD_UNKNOWN|"
+    r"DIGEST_INVALID|SIZE_INVALID|TOOMANYREQUESTS)\b"
+)
+
+
+def extract_http_status(text):
+    for pattern in HTTP_STATUS_PATTERNS:
+        match = pattern.search(text)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def classify_registry_error(output):
+    """Map Docker/OCI output to a fixed safe category and optional HTTP status.
+
+    Raw output is never emitted; only fixed category names and numeric HTTP
+    status codes can leave this function.
+    """
+    text = ANSI_RE.sub("", output or "")
+    lower = text.lower()
+    status = extract_http_status(text)
+    oci_codes = set(OCI_ERROR_CODES_RE.findall(text))
+
+    def has(*needles):
+        return any(needle in lower for needle in needles)
+
+    if (
+        has(
+            "denied",
+            "unauthorized",
+            "authentication required",
+            "insufficient_scope",
+            "permission denied",
+            "access denied",
+            "not authorized",
+            "requested access to the resource is denied",
+            "forbidden",
+        )
+        or oci_codes & {"DENIED", "UNAUTHORIZED"}
+        or status in (401, 403)
+    ):
+        return RegistryDiagnostic("permission_denied", status)
+    if has(
+        "quota exceeded",
+        "storage quota",
+        "disk quota",
+        "quota has been exceeded",
+        "insufficient storage",
+    ) or status == 507:
+        return RegistryDiagnostic("quota_exceeded", status)
+    if (
+        has("too many requests", "rate limit", "ratelimit", "rate-limited")
+        or "TOOMANYREQUESTS" in oci_codes
+        or status == 429
+    ):
+        return RegistryDiagnostic("rate_limited", status)
+    if (
+        has(
+            "unsupported manifest",
+            "unsupported media type",
+            "invalid media type",
+            "manifest media type",
+            "manifest invalid",
+            "invalid manifest",
+            "unsupported content type",
+        )
+        or oci_codes & {"UNSUPPORTED", "MANIFEST_INVALID"}
+    ):
+        return RegistryDiagnostic("unsupported_media_type", status)
+    if (
+        has(
+            "invalid reference format",
+            "invalid repository",
+            "repository name must be lowercase",
+            "invalid tag",
+            "invalid repository name",
+            "name contains invalid characters",
+            "repository does not exist",
+            "name unknown",
+        )
+        or oci_codes & {"NAME_INVALID", "NAME_UNKNOWN"}
+    ):
+        return RegistryDiagnostic("invalid_repository", status)
+    if (
+        has("upload unknown", "blob upload", "digest invalid", "size invalid")
+        or oci_codes
+        & {
+            "BLOB_UPLOAD_INVALID",
+            "BLOB_UPLOAD_UNKNOWN",
+            "DIGEST_INVALID",
+            "SIZE_INVALID",
+        }
+    ):
+        return RegistryDiagnostic("upload_rejected", status)
+    if (
+        has(
+            "connection refused",
+            "connection reset",
+            "i/o timeout",
+            "context deadline exceeded",
+            "deadline exceeded",
+            "tls handshake",
+            "no such host",
+            "network is unreachable",
+            "broken pipe",
+            "temporary failure in name resolution",
+            "proxyconnect",
+            "dial tcp",
+            "unexpected eof",
+            "transport error",
+        )
+        or status == 408
+    ):
+        return RegistryDiagnostic("transport_error", status)
+    if status is not None and 500 <= status <= 599:
+        return RegistryDiagnostic("registry_server_error", status)
+    if status is not None and 400 <= status <= 499:
+        return RegistryDiagnostic("registry_http_error", status)
+    if (
+        has("manifest unknown", "not found", "no such manifest", "repository not found")
+        or "MANIFEST_UNKNOWN" in oci_codes
+    ):
+        return RegistryDiagnostic("not_found", status)
+    return RegistryDiagnostic("unknown", status)
+
+
 @dataclass
 class ApiResponse:
     status: int | None
@@ -301,27 +467,32 @@ def bootstrap_placeholder(
             raise OperationFailed(recheck.reason or "package_unverifiable")
 
         inspect_tag_command = ["docker", "buildx", "imagetools", "inspect", image]
-        rc, _output = run_command(inspect_tag_command)
+        rc, inspect_output = run_command(inspect_tag_command)
         if rc == 0:
             raise OperationFailed("bootstrap_tag_already_exists")
+        inspect_diag = classify_registry_error(inspect_output)
 
         push_command = ["docker", "push", image]
         rc, output = run_command(push_command)
         if rc != 0:
+            push_diag = classify_registry_error(output)
             after = inspect_package(api_get, api_base, org, package, token)
             if after.kind == "existing_public":
                 raise OperationFailed(after.reason or "package_not_private_http_200")
             if after.kind == "existing_private":
                 raise OperationFailed("bootstrap_race_retry_required")
+            if push_diag.category != "unknown" or push_diag.http_status is not None:
+                raise OperationFailed(push_diag.reason())
             if after.kind in ("access_denied", "auth_failed"):
                 raise OperationFailed(after.reason or "package_access_denied")
-            if after.kind == "bootstrap_candidate" and re.search(
-                r"denied|unauthorized|authentication required", output or "", re.IGNORECASE
+            if (
+                inspect_diag.category not in ("unknown", "not_found")
+                or inspect_diag.http_status is not None
             ):
-                raise OperationFailed("package_access_denied")
+                raise OperationFailed(inspect_diag.reason(inspect_fallback=True))
             if after.kind == "unverifiable":
                 raise OperationFailed(after.reason or "bootstrap_verification_failed")
-            raise OperationFailed("bootstrap_push_failed")
+            raise OperationFailed("bootstrap_push_failed_unknown")
     finally:
         shutil.rmtree(context, ignore_errors=True)
     return "ghcr_bootstrap_placeholder_pushed"

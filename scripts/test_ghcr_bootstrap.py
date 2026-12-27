@@ -266,10 +266,51 @@ class GhcrBootstrapTests(unittest.TestCase):
                 self.assertEqual(list(Path(build_root).iterdir()), [])
                 self.assertNotIn("push", " ".join(runner.commands[0]))
 
-    def test_failed_bootstrap_push_denied_or_generic_cleans_up(self):
+    def test_failed_bootstrap_push_diagnostics_and_redaction(self):
+        secret = "SECRET_AUTH_HEADER_SIGNED_URL_AND_TOKEN"
         cases = [
-            ("denied: requested access to resource is denied", "package_access_denied"),
-            ("network timeout", "bootstrap_push_failed"),
+            (
+                "denied: requested access to the resource is denied",
+                "bootstrap_push_failed_permission_denied",
+            ),
+            (
+                "error: 403 Forbidden; Authorization: Bearer " + secret
+                + " https://ghcr.io/v2/signed?token=" + secret,
+                "bootstrap_push_failed_permission_denied_http_403",
+            ),
+            (
+                "unsupported manifest media type: application/vnd.oci.image.index.v1+json; "
+                "status code 400",
+                "bootstrap_push_failed_unsupported_media_type_http_400",
+            ),
+            (
+                "invalid reference format: repository name must be lowercase " + secret,
+                "bootstrap_push_failed_invalid_repository",
+            ),
+            (
+                "quota exceeded: storage quota " + secret,
+                "bootstrap_push_failed_quota_exceeded",
+            ),
+            (
+                "429 Too Many Requests " + secret,
+                "bootstrap_push_failed_rate_limited_http_429",
+            ),
+            (
+                "dial tcp: lookup ghcr.io: no such host " + secret,
+                "bootstrap_push_failed_transport_error",
+            ),
+            (
+                "received unexpected HTTP status: 503 Service Unavailable " + secret,
+                "bootstrap_push_failed_registry_server_error_http_503",
+            ),
+            (
+                '{"errors":[{"code":"UNSUPPORTED","message":"' + secret + '"}]}',
+                "bootstrap_push_failed_unsupported_media_type",
+            ),
+            (
+                "something totally unexpected " + secret,
+                "bootstrap_push_failed_unknown",
+            ),
         ]
         for push_output, reason in cases:
             with self.subTest(reason=reason), tempfile.TemporaryDirectory() as build_root:
@@ -290,10 +331,73 @@ class GhcrBootstrapTests(unittest.TestCase):
                 )
                 self.assertEqual(code, 1, output)
                 self.assertIn(f"status=FAIL reason={reason}", output)
-                self.assertNotIn(push_output, output)
+                for forbidden in (push_output, secret, "Authorization:", "ghcr.io/v2/signed"):
+                    self.assertNotIn(forbidden, output)
                 self.assertEqual(list(Path(build_root).iterdir()), [])
                 self.assertEqual(len(api.calls), 3)
                 self.assertEqual(len(runner.commands), 3)
+
+    def test_tag_inspect_fallback_diagnostic_never_leaks_raw_output(self):
+        secret = "SECRET_INSPECT_DETAIL"
+        api = FakeApi([(404, None), (404, None), (404, None)], forbid_org_list=True)
+        runner = FakeRunner(
+            inspect=(1, "permission denied for signed URL https://x.test/?sig=" + secret),
+            push=(1, "opaque push rejection " + secret),
+        )
+        with tempfile.TemporaryDirectory() as build_root:
+            code, output = self.run_main(
+                [
+                    "bootstrap", "--org", ORG, "--package", PACKAGE,
+                    "--token-env", "REGISTRY_TOKEN", "--api-base", API_BASE,
+                    "--registry", "ghcr.io",
+                ],
+                api,
+                runner=runner,
+                build_root=build_root,
+            )
+            self.assertEqual(code, 1, output)
+            self.assertIn(
+                "status=FAIL reason=bootstrap_push_failed_inspect_permission_denied",
+                output,
+            )
+            self.assertNotIn(secret, output)
+            self.assertNotIn("https://", output)
+            self.assertEqual(list(Path(build_root).iterdir()), [])
+
+        api = FakeApi([(404, None), (404, None), (404, None)], forbid_org_list=True)
+        runner = FakeRunner(inspect=(1, "manifest unknown: not found"), push=(1, "opaque failure"))
+        with tempfile.TemporaryDirectory() as build_root:
+            code, output = self.run_main(
+                [
+                    "bootstrap", "--org", ORG, "--package", PACKAGE,
+                    "--token-env", "REGISTRY_TOKEN", "--api-base", API_BASE,
+                    "--registry", "ghcr.io",
+                ],
+                api,
+                runner=runner,
+                build_root=build_root,
+            )
+            self.assertEqual(code, 1, output)
+            self.assertIn("status=FAIL reason=bootstrap_push_failed_unknown", output)
+
+    def test_classify_registry_error_fixed_tokens_and_numeric_status_only(self):
+        marker = "SECRET_RAW_OUTPUT_DO_NOT_EMIT"
+        cases = [
+            (f'Get "https://ghcr.io/v2/org/pkg?token={marker}": denied', "permission_denied", None),
+            ("HTTP/1.1 403 Forbidden " + marker, "permission_denied", 403),
+            ('{"status":413,"message":"' + marker + '"}', "registry_http_error", 413),
+            ("500 Internal Server Error", "registry_server_error", 500),
+            ("context deadline exceeded " + marker, "transport_error", None),
+            ("unsupported manifest media type " + marker, "unsupported_media_type", None),
+        ]
+        for raw, category, status in cases:
+            with self.subTest(category=category, status=status):
+                diagnostic = gb.classify_registry_error(raw)
+                self.assertEqual((diagnostic.category, diagnostic.http_status), (category, status))
+                reason = diagnostic.reason()
+                self.assertNotIn(marker, reason)
+                self.assertNotIn("https://", reason)
+                self.assertRegex(reason, r"^bootstrap_push_failed_[a-z0-9_]+$")
 
     def test_existing_bootstrap_tag_blocks_overwrite_before_push(self):
         api = FakeApi([(404, None), (404, None)], forbid_org_list=True)
