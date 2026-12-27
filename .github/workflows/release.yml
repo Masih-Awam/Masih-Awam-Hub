@@ -484,13 +484,16 @@ jobs:
         env:
           REGISTRY_TOKEN: ${{ secrets.GHCR_TOKEN || github.token }}
           PINNED_SHA: ${{ needs.preflight.outputs.pinned_sha }}
+          VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           set -euo pipefail
-          python3 - "${REGISTRY_TOKEN}" "${PINNED_SHA}" <<'PY'
+          python3 - "${REGISTRY_TOKEN}" "${PINNED_SHA}" "${VERSION}" <<'PY'
           import json, sys, urllib.error, urllib.request
-          token, sha = sys.argv[1], sys.argv[2]
+          token, sha, version = sys.argv[1], sys.argv[2], sys.argv[3]
           package = "masih-awam-nexus"
           tags_to_drop = {f"sha-{sha}-amd64", f"sha-{sha}-arm64"}
+          immutable_tags = {f"v{version}", f"sha-{sha}"}
+          all_items = []
           page = 1
           while True:
               req = urllib.request.Request(
@@ -506,18 +509,30 @@ jobs:
               if not isinstance(items, list):
                   print("status=FAIL reason=cleanup_lookup_invalid")
                   raise SystemExit(1)
-              for item in items:
-                  version_tags = set(item.get("metadata", {}).get("container", {}).get("tags", []))
-                  if version_tags and version_tags.issubset(tags_to_drop):
-                      del_req = urllib.request.Request(
-                          f"https://api.github.com/orgs/Masih-Awam/packages/container/{package}/versions/{item['id']}",
-                          method="DELETE",
-                          headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
-                      )
-                      urllib.request.urlopen(del_req, timeout=20).close()
-                      print(f"status=PASS check=staging_tag_cleaned version_id={item['id']}")
+              all_items.extend(items)
               if len(items) < 100:
                   break
               page += 1
+          # Never delete staging manifests after an immutable version/sha index
+          # exists: GHCR may expose the referenced child manifests with only the
+          # per-arch tags. Deleting them could break the immutable multi-arch tag.
+          present_tags = {
+              tag
+              for item in all_items
+              for tag in item.get("metadata", {}).get("container", {}).get("tags", [])
+          }
+          if present_tags & immutable_tags:
+              print("status=PASS check=cleanup_skipped_immutable_tags_present")
+              raise SystemExit(0)
+          for item in all_items:
+              version_tags = set(item.get("metadata", {}).get("container", {}).get("tags", []))
+              if version_tags and version_tags.issubset(tags_to_drop):
+                  del_req = urllib.request.Request(
+                      f"https://api.github.com/orgs/Masih-Awam/packages/container/{package}/versions/{item['id']}",
+                      method="DELETE",
+                      headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+                  )
+                  urllib.request.urlopen(del_req, timeout=20).close()
+                  print(f"status=PASS check=staging_tag_cleaned version_id={item['id']}")
           print("status=PASS check=cleanup_complete")
           PY

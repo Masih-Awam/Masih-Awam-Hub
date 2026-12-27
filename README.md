@@ -45,6 +45,6 @@ Configure protected GitHub Environments limited to branch `main` under **Setting
 
 ## Version Derivation & Recovery
 
-- Completed Nexus release records are public Hub releases tagged `nexus-vMAJOR.MINOR.PATCH` with non-sensitive version/digest/status metadata. Drafts, prereleases, malformed matching tags, and unrelated Hub project tags/releases are ignored.
+- Completed Nexus release records are public Hub releases tagged `nexus-vMAJOR.MINOR.PATCH` with non-sensitive version/digest/status metadata. Drafts, prereleases, and unrelated Hub project tags/releases are ignored; malformed `nexus-v...` tags fail closed.
 - `scripts/release_version.py` derives the next patch numerically (`0.1.9` -> `0.1.10`, not lexicographic) and rejects tag collisions. Local checks: `python3 scripts/test_release_version.py`.
 - **Partial-failure recovery**: if version promotion succeeded but `latest`/release recording failed, the immutable `vX.Y.Z` and `sha-<nexus-sha>` tags both exist with the same manifest digest and no completed Hub release record. Re-running the manual release resumes from that verified digest (`resume=true`), updates `latest` to the same digest, and records the release without rebuilding or overwriting immutable tags. Inconsistent tag states (only one tag, mismatched digests, or a pre-existing tag without release) fail closed and require documented owner cleanup before retry.
