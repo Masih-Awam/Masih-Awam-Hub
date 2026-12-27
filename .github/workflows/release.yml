@@ -27,7 +27,7 @@ env:
 
 jobs:
   preflight:
-    name: Validate Approval, Version, Exact CI, Private GHCR & Tags
+    name: Validate Approval, Version, CI Evidence, Private GHCR & Tags
     if: github.ref == 'refs/heads/main'
     environment: nexus-release
     permissions:
@@ -95,40 +95,20 @@ jobs:
           echo "sha=${PINNED_SHA}" >> "${GITHUB_OUTPUT}"
           echo "status=PASS check=pinned_nexus_merged_to_main sha=${PINNED_SHA}"
 
-      - name: Verify exact-Hub-SHA full CI run (all 3 jobs successful, no skipped jobs)
+      - name: Verify reusable equivalent-input Nexus CI evidence
         env:
           GITHUB_TOKEN: ${{ github.token }}
           HUB_SHA: ${{ github.sha }}
+          NEXUS_SHA: ${{ steps.pinned.outputs.sha }}
           NEXUS_STEP_PROFILE: structured
         run: |
           set -euo pipefail
-          ./scripts/run-sanitized.sh exact-ci-gate -- python3 - "${GITHUB_TOKEN}" "${HUB_SHA}" <<'PY'
-          import json, sys, urllib.request
-          token, sha = sys.argv[1], sys.argv[2]
-          headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
-          def get(url):
-              req = urllib.request.Request(url, headers=headers)
-              with urllib.request.urlopen(req, timeout=20) as response:
-                  return json.load(response)
-          required = {
-              "Static Gates & Tests (Rust + Web)",
-              "Native Build, Scan & Runtime (amd64)",
-              "Native Build, Scan & Runtime (arm64)",
-          }
-          runs = get(f"https://api.github.com/repos/Masih-Awam/Masih-Awam-Hub/actions/runs?head_sha={sha}&status=completed&per_page=50").get("workflow_runs", [])
-          for run in runs:
-              if run.get("name") != "Nexus CI Verification" or run.get("conclusion") != "success":
-                  continue
-              if run.get("head_sha") != sha or run.get("event") != "workflow_dispatch":
-                  continue
-              jobs = get(f"https://api.github.com/repos/Masih-Awam/Masih-Awam-Hub/actions/runs/{run['id']}/jobs?per_page=100").get("jobs", [])
-              conclusions = {job.get("name"): job.get("conclusion") for job in jobs}
-              if required.issubset(conclusions) and all(value == "success" for value in conclusions.values()):
-                  print(f"status=PASS check=exact_sha_ci run_id={run['id']} jobs={len(conclusions)}")
-                  raise SystemExit(0)
-          print("status=FAIL reason=no_full_passing_exact_sha_ci_run")
-          raise SystemExit(1)
-          PY
+          ./scripts/run-sanitized.sh ci-evidence-gate -- \
+            python3 scripts/release_ci_evidence.py \
+              --hub-sha "${HUB_SHA}" \
+              --nexus-sha "${NEXUS_SHA}" \
+              --repo-dir "${GITHUB_WORKSPACE}" \
+              --token-env GITHUB_TOKEN
 
       - name: Fetch authoritative Hub releases and tags
         env:
