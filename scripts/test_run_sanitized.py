@@ -122,6 +122,8 @@ class RunSanitizedTests(unittest.TestCase):
     def test_structured_profile_only_forwards_allowlisted_safe_status(self):
         code = (
             "print('status=FAIL reason=no_full_passing_exact_sha_ci_run run_id=123'); "
+            "print('status=PASS check=private_package version_tag_exists=false "
+            "sha_tag_exists=false bootstrap_required=false'); "
             f"print('status=PASS check=leak {MARKER}')"
         )
         with tempfile.TemporaryDirectory() as tmp:
@@ -131,6 +133,11 @@ class RunSanitizedTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, output)
             self.assertIn(
                 "event=structured status=FAIL reason=no_full_passing_exact_sha_ci_run run_id=123",
+                output,
+            )
+            self.assertIn(
+                "event=structured status=PASS check=private_package "
+                "version_tag_exists=false sha_tag_exists=false bootstrap_required=false",
                 output,
             )
             self.assertNotIn(MARKER, output)

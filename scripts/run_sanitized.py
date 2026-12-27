@@ -35,6 +35,9 @@ ALLOWED_STRUCTURED_KEYS = {
     "step",
     "metric",
     "pinned_nexus_sha",
+    "version_tag_exists",
+    "sha_tag_exists",
+    "bootstrap_required",
 }
 PROFILES = {
     "generic",
