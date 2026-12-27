@@ -1,13 +1,7 @@
 name: Nexus CI Verification
 
 on:
-  workflow_dispatch:
-    inputs:
-      run_runtime_matrix:
-        description: Build, Trivy-scan, and natively verify api, browser-worker, and cli-worker on amd64 and arm64
-        required: false
-        type: boolean
-        default: true
+  workflow_dispatch: {}
 
 permissions:
   contents: read
@@ -25,11 +19,25 @@ env:
 
 jobs:
   quality-gates:
-    name: Static Gates & Tests (Node 24)
+    name: Static Gates & Tests (Rust + Web)
     if: github.ref == 'refs/heads/main'
     environment: nexus-ci
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+        env:
+          POSTGRES_DB: masih_awam
+          POSTGRES_USER: nexus
+          POSTGRES_PASSWORD: ci-test-db-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nexus -d masih_awam"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
     steps:
       - name: Enforce trusted ref and required environment secret (fail-closed)
         env:
@@ -71,8 +79,8 @@ jobs:
         run: |
           set -euo pipefail
           PINNED_SHA="$(git ls-tree HEAD nexus | awk '{print $3}')"
-          if [ -z "${PINNED_SHA}" ]; then
-            echo "status=FAIL reason=missing_submodule_gitlink"
+          if ! echo "${PINNED_SHA}" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "status=FAIL reason=missing_or_invalid_submodule_gitlink"
             exit 1
           fi
           ./scripts/run-sanitized.sh nexus-checkout -- git -C nexus checkout --detach "${PINNED_SHA}"
@@ -84,35 +92,39 @@ jobs:
           node-version: "24"
           package-manager-cache: false
 
-      - name: Install dependencies (deterministic root + web)
+      - name: Install Rust stable toolchain (composition only)
         run: |
           set -euo pipefail
-          ./scripts/run-sanitized.sh root-npm-ci -- npm --prefix nexus ci --no-audit --no-fund
-          ./scripts/run-sanitized.sh web-npm-ci -- npm --prefix nexus/web ci --no-audit --no-fund
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy >/dev/null
+          rustup default stable
+          rustc --version
 
-      - name: Strict dependency audits (zero findings at any severity)
+      - name: Install frontend dependencies deterministically
+        run: ./scripts/run-sanitized.sh web-npm-ci -- npm --prefix nexus/web ci --no-audit --no-fund
+
+      - name: Frontend audit, lint, build and tests
         run: |
           set -euo pipefail
-          ./scripts/run-sanitized.sh root-audit -- npm --prefix nexus audit
           ./scripts/run-sanitized.sh web-audit -- npm --prefix nexus/web audit
-
-      - name: Static checks and builds (sanitized)
-        run: |
-          set -euo pipefail
-          ./scripts/run-sanitized.sh root-typecheck -- npm --prefix nexus run typecheck
-          ./scripts/run-sanitized.sh root-lint -- npm --prefix nexus run lint
           ./scripts/run-sanitized.sh web-lint -- npm --prefix nexus/web run lint
-          ./scripts/run-sanitized.sh root-build -- npm --prefix nexus run build
           ./scripts/run-sanitized.sh web-build -- npm --prefix nexus/web run build
+          ./scripts/run-sanitized.sh web-test -- npm --prefix nexus/web test
 
-      - name: Run test suites (root + web, critical-path testing policy)
+      - name: Rust fmt, clippy (warnings denied), locked release build and tests
+        env:
+          TEST_DATABASE_URL: postgresql://nexus:ci-test-db-password@127.0.0.1:5432/masih_awam
         run: |
           set -euo pipefail
-          if [ -x /usr/bin/google-chrome ]; then
-            export CHROMIUM_PATH=/usr/bin/google-chrome
-          fi
-          ./scripts/run-sanitized.sh root-test -- npm --prefix nexus test
-          ./scripts/run-sanitized.sh web-test -- npm --prefix nexus/web test
+          ./scripts/run-sanitized.sh rust-fmt -- bash -c 'cd nexus && cargo fmt --all --check'
+          ./scripts/run-sanitized.sh rust-clippy -- bash -c 'cd nexus && cargo clippy --all-targets --locked -- -D warnings'
+          ./scripts/run-sanitized.sh rust-build -- bash -c 'cd nexus && cargo build --release --locked'
+          ./scripts/run-sanitized.sh rust-test -- bash -c 'cd nexus && cargo test --locked -- --test-threads=1'
+
+      - name: Rust dependency security audit (locked)
+        run: |
+          set -euo pipefail
+          ./scripts/run-sanitized.sh cargo-audit-install -- cargo install cargo-audit --version 0.23.0 --locked
+          ./scripts/run-sanitized.sh rust-audit -- bash -c 'cd nexus && cargo audit'
 
       - name: Purge private runner-local logs
         if: always()
@@ -120,11 +132,11 @@ jobs:
 
   runtime-matrix:
     name: Native Build, Scan & Runtime (${{ matrix.arch }})
-    if: github.ref == 'refs/heads/main' && inputs.run_runtime_matrix
+    if: github.ref == 'refs/heads/main'
     needs: quality-gates
     environment: nexus-ci
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 50
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -170,68 +182,59 @@ jobs:
           set -euo pipefail
           chmod +x scripts/run-sanitized.sh scripts/verify-runtime.sh
           PINNED_SHA="$(git ls-tree HEAD nexus | awk '{print $3}')"
+          if [ -z "${PINNED_SHA}" ]; then
+            echo "status=FAIL reason=missing_submodule_gitlink"
+            exit 1
+          fi
           ./scripts/run-sanitized.sh nexus-checkout -- git -C nexus checkout --detach "${PINNED_SHA}"
           echo "pinned_nexus_sha=${PINNED_SHA} arch=${{ matrix.arch }}"
 
-      - name: Build local native api, browser-worker, and cli-worker images (no cache/records/provenance)
+      - name: Build one native Nexus image (no cache/records/provenance)
         run: |
           set -euo pipefail
-          for target in api browser-worker cli-worker; do
-            ./scripts/run-sanitized.sh "build-${target}-${{ matrix.arch }}" -- \
-              docker buildx build --target "${target}" --platform "linux/${{ matrix.arch }}" \
-              --provenance=false --sbom=false --load -t "local/nexus-${target}:${{ matrix.arch }}" nexus
-          done
-          API_BYTES="$(docker image inspect --format '{{.Size}}' "local/nexus-api:${{ matrix.arch }}")"
-          WORKER_BYTES="$(docker image inspect --format '{{.Size}}' "local/nexus-browser-worker:${{ matrix.arch }}")"
-          CLI_BYTES="$(docker image inspect --format '{{.Size}}' "local/nexus-cli-worker:${{ matrix.arch }}")"
-          echo "image_bytes arch=${{ matrix.arch }} api=${API_BYTES} browser_worker=${WORKER_BYTES} cli_worker=${CLI_BYTES}"
+          PINNED_SHA="$(git ls-tree HEAD nexus | awk '{print $3}')"
+          ./scripts/run-sanitized.sh "build-nexus-${{ matrix.arch }}" -- \
+            docker buildx build --platform "linux/${{ matrix.arch }}" \
+            --build-arg SOURCE_REVISION="${PINNED_SHA}" \
+            --build-arg NEXUS_VERSION="ci-${GITHUB_SHA}" \
+            --provenance=false --sbom=false --load \
+            -t "local/nexus:${{ matrix.arch }}" nexus
+          IMAGE_BYTES="$(docker image inspect --format '{{.Size}}' "local/nexus:${{ matrix.arch }}")"
+          echo "metric image_bytes=${IMAGE_BYTES} arch=${{ matrix.arch }}"
 
-      - name: Trivy scan all three targets (digest-pinned scanner, record findings without aborting runtime checks)
+      - name: Trivy scan exact native image (fixable HIGH/CRITICAL policy)
         run: |
           set -euo pipefail
-          SCAN_FAILED=0
-          for target in api browser-worker cli-worker; do
-            IMG="local/nexus-${target}:${{ matrix.arch }}"
-            ./scripts/run-sanitized.sh "trivy-${target}-${{ matrix.arch }}" -- \
-              docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
-              "${TRIVY_IMAGE}" image --scanners vuln --severity HIGH,CRITICAL --format json --output /dev/stdout "${IMG}"
-            OUT="/tmp/nexus-private-logs/trivy-${target}-${{ matrix.arch }}.log"
-            if ! python3 -c '
+          IMG="local/nexus:${{ matrix.arch }}"
+          ./scripts/run-sanitized.sh "trivy-${{ matrix.arch }}" -- \
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            "${TRIVY_IMAGE}" image --scanners vuln --severity HIGH,CRITICAL --format json --output /dev/stdout "${IMG}"
+          OUT="/tmp/nexus-private-logs/trivy-${{ matrix.arch }}.log"
+          python3 - "${OUT}" "${{ matrix.arch }}" <<'PY'
           import json, sys
-          target, arch, path = sys.argv[1], sys.argv[2], sys.argv[3]
-          d = json.load(open(path))
-          crit = fix_high = unfix_high = 0
-          for r in d.get("Results", []):
-              for v in r.get("Vulnerabilities") or []:
-                  sev = v.get("Severity")
-                  fixed = bool(v.get("FixedVersion"))
-                  if sev == "CRITICAL":
-                      crit += 1
-                  elif sev == "HIGH":
-                      if fixed:
-                          fix_high += 1
+          path, arch = sys.argv[1], sys.argv[2]
+          data = json.load(open(path))
+          critical = fixable_high = unfixed_high = 0
+          for result in data.get("Results", []):
+              for vuln in result.get("Vulnerabilities") or []:
+                  severity = vuln.get("Severity")
+                  if severity == "CRITICAL":
+                      critical += 1
+                  elif severity == "HIGH":
+                      if vuln.get("FixedVersion"):
+                          fixable_high += 1
                       else:
-                          unfix_high += 1
-          print(f"trivy target={target} arch={arch} critical={crit} fixable_high={fix_high} unfixed_high={unfix_high}")
-          if crit > 0 or fix_high > 0:
+                          unfixed_high += 1
+          print(f"scan arch={arch} critical={critical} fixable_high={fixable_high} unfixed_high={unfixed_high}")
+          if critical > 0 or fixable_high > 0:
+              print(f"status=FAIL reason=trivy_policy_violation arch={arch}")
               raise SystemExit(1)
-          ' "${target}" "${{ matrix.arch }}" "${OUT}"; then
-              SCAN_FAILED=1
-            fi
-          done
-          echo "SCAN_FAILED=${SCAN_FAILED}" >> "${GITHUB_ENV}"
+          print(f"status=PASS check=trivy_policy arch={arch}")
+          PY
 
-      - name: Native runtime verification (argon2, sandboxed Chromium, cli-worker, 5-service Compose isolation)
-        run: ./scripts/verify-runtime.sh "${{ matrix.arch }}"
+      - name: Native container identity, DB migration, legacy fixture and backup smoke
+        run: ./scripts/verify-runtime.sh "${{ matrix.arch }}" nexus
 
-      - name: Fail gate if Trivy reported CRITICAL or fixable HIGH
-        run: |
-          if [ "${SCAN_FAILED:-1}" != "0" ]; then
-            echo "status=FAIL reason=trivy_policy_violation arch=${{ matrix.arch }}"
-            exit 1
-          fi
-          echo "status=PASS check=trivy_policy arch=${{ matrix.arch }}"
-
-      - name: Cleanup private logs
+      - name: Purge private runner-local logs
         if: always()
         run: rm -rf /tmp/nexus-private-logs

@@ -1,43 +1,50 @@
 # Masih Awam Hub
 
-CI/CD and container release orchestration repository for Masih Awam.
+Public CI/CD and private container release orchestration for Masih Awam Nexus.
 
 ## Security & Confidentiality Policy
 
-- This repository is **public** and stores **no proprietary source code, prompts, internal schemas, credentials, SBOMs, or unredacted logs**.
-- Application source lives in the private [`Masih-Awam/Masih-Awam-Nexus`](https://github.com/Masih-Awam/Masih-Awam-Nexus) repository, referenced here strictly as a SHA-pinned git submodule (`nexus/`).
+- This repository is **public** and stores **no proprietary source code, prompts, internal schemas, credentials, SBOMs, artifacts, or unredacted logs**.
+- Application source lives in the private [`Masih-Awam/Masih-Awam-Nexus`](https://github.com/Masih-Awam/Masih-Awam-Nexus) repository, referenced here only as a SHA-pinned git submodule (`nexus/`) with a read-only deploy key.
 - **Zero public caches, build records, summaries, artifacts, provenance, or raw logs**:
-  - Docker `type=gha` caching and `setup-node` caching (`package-manager-cache: false`) are **disabled**.
+  - Docker `type=gha` caching and `setup-node` caching (`package-manager-cache: false`) are disabled.
   - `DOCKER_BUILD_RECORD_UPLOAD=false`, `DOCKER_BUILD_SUMMARY=false`, `DOCKER_BUILD_NO_SUMMARY=true`, and `BUILDX_NO_DEFAULT_ATTESTATIONS=1` are set globally.
-  - `release.yml` uses sanitized Docker CLI (`imagetools create`) instead of `docker/build-push-action`.
-  - No GitHub Actions artifacts or SARIF reports are uploaded from this repository.
-  - `scripts/run-sanitized.sh` captures raw output in ephemeral runner-local `0600` files (`/tmp/nexus-private-logs/`, purged in `if: always()`) and emits only sanitized `step=<name> status=PASS|FAIL` and aggregate metrics.
+  - Release promotion uses sanitized Docker CLI (`imagetools create`) instead of `docker/build-push-action`.
+  - No GitHub Actions artifacts or SARIF reports are uploaded.
+  - `scripts/run-sanitized.sh` captures raw output in ephemeral runner-local `0600` files (`/tmp/nexus-private-logs/`, purged in `if: always()`) and emits only sanitized `status=PASS|FAIL` and aggregate metrics.
+- Private Nexus logs, images, and source must never be copied into this public repository or public package registries.
 
 ## Workflow Trigger Policy (`workflow_dispatch` Only)
 
-All GitHub Actions workflows in this repository are **manually triggered only** via `workflow_dispatch`, restricted to `refs/heads/main`, and gated behind protected GitHub Environments:
+Both workflows are **manually triggered only**, restricted to trusted `refs/heads/main`, and gated behind protected GitHub Environments:
 
 | Workflow | Environment | Purpose |
 | --- | --- | --- |
-| `.github/workflows/ci.yml` | `nexus-ci` | Canary leak check, deterministic Node 24 root + `web/` `npm ci`, strict `npm audit`, `typecheck`, `lint`, `build`, `npm test` (critical-path testing policy), and **native** `ubuntu-24.04` (`amd64`) + `ubuntu-24.04-arm` (`arm64`) build, digest-pinned Trivy scan (`no ignore-unfixed`), `@node-rs/argon2`, sandboxed Chromium, `cli-worker`, and 5-service Compose isolation checks |
-| `.github/workflows/release.yml` | `nexus-release` | Fail-closed preflight (explicit approval, exact `expected_nexus_sha`, all 3 exact-Hub-SHA CI jobs `success`, all 3 GHCR packages exist as `private`, paginated no-overwrite check for release + SHA + `sha-<arch>` tags), native dual-arch build/Trivy-scan/`verify-runtime.sh`/stage, zero-rebuild manifest promotion via `imagetools create` (preserving promoted child manifests), and paginated `cleanup-on-failure` job |
+| `.github/workflows/ci.yml` | `nexus-ci` | Rust stable fmt/clippy (`-D warnings`)/locked release build/tests + `cargo audit`, deterministic `web/` npm ci/lint/build/test/audit, and native `linux/amd64` + `linux/arm64` single-image build, Trivy scan (CRITICAL / fixable HIGH fail policy), non-root/minimal runtime check, fresh-PostgreSQL identity smoke, legacy migration smoke, and pre-migration backup/restore verification |
+| `.github/workflows/release.yml` | `nexus-release` | Fail-closed preflight (explicit `confirm_release`, exact Hub SHA full 3-job CI pass, Nexus commit merged to Nexus main, private GHCR package verification, Hub tag/release collision checks, recoverable partial-release detection), automatic next Nexus patch derivation from completed Hub release records (`nexus-vX.Y.Z`), native build/scan/runtime verification, immutable `vX.Y.Z` + `sha-<nexus-sha>` manifest promotion without rebuild, `latest` update only after version publication, public Hub release/tag with non-sensitive version/digest/status, and per-arch staging tag cleanup on failure |
 
-## Target Images (Private GHCR)
+No `push`, `pull_request`, tag, schedule, release, or workflow-run triggers exist.
 
-- `ghcr.io/masih-awam/masih-awam-nexus-api` (`linux/amd64`, `linux/arm64`)
-- `ghcr.io/masih-awam/masih-awam-nexus-browser-worker` (`linux/amd64`, `linux/arm64`)
-- `ghcr.io/masih-awam/masih-awam-nexus-cli-worker` (`linux/amd64`, `linux/arm64`)
+## Target Image (Private GHCR)
 
-All three images are published digest-pinned (`@sha256:...`) to **private GHCR**. `linux/arm/v7` is not a supported release target.
+- `ghcr.io/masih-awam/masih-awam-nexus` (`linux/amd64`, `linux/arm64`)
+- Published digest-pinned (`@sha256:...`) to **private GHCR**. `linux/arm/v7` is not supported.
+- Release tags: immutable `v0.1.0`, `v0.1.1`, ... (first production release `v0.1.0`; subsequent releases increment Nexus patch automatically); mutable `latest` points to the same verified multi-arch manifest digest after successful version publication.
 
 ## Required Protected Environments & Secrets (Owner Setup)
 
-**Never store `NEXUS_SUBMODULE_SSH_KEY` as a repository-level secret.** Configure protected GitHub Environments restricted to branch `main` under **Settings → Environments**:
+Configure protected GitHub Environments limited to branch `main` under **Settings → Environments**:
 
 1. **`nexus-ci`** (deployment branch policy: `main` only):
    - Secret `NEXUS_SUBMODULE_SSH_KEY`: read-only SSH deploy key for `Masih-Awam/Masih-Awam-Nexus`.
-   - No registry token is needed for CI.
 2. **`nexus-release`** (deployment branch policy: `main` only + required reviewer):
    - Secret `NEXUS_SUBMODULE_SSH_KEY`: read-only SSH deploy key for `Masih-Awam/Masih-Awam-Nexus`.
-   - **GHCR bootstrap (one-time before first release)**: GHCR creates packages on first push (**private by default**, never via a UI "create package" button). Push a non-proprietary `FROM scratch` `:bootstrap-placeholder` image to each of the 3 package names under `ghcr.io/masih-awam/`, verify all 3 show **Private** visibility, and grant `Masih-Awam/Masih-Awam-Hub` **Write** access under Package Settings → Manage Actions access. Do **not** link the packages to this public repository.
-   - **GHCR publishing auth**: `release.yml` uses built-in `GITHUB_TOKEN` (`permissions: { contents: read, actions: read, packages: read }` on `preflight`, and `packages: write` on `stage-and-scan`, `publish`, and `cleanup-on-failure`) by default. If your org package visibility API requires a separate org-scoped token, set optional Environment secret `GHCR_TOKEN` (least-privilege `read:packages` + `write:packages`).
+   - **GHCR bootstrap prerequisite (one-time external prerequisite)**: the private package `ghcr.io/masih-awam/masih-awam-nexus` must already exist with **Private** visibility and `Masih-Awam/Masih-Awam-Hub` must have package write access. Bootstrap safely by pushing a non-proprietary `FROM scratch` placeholder to the private package name and verifying visibility before the first release; do not link the package to this public repository.
+   - **GHCR publishing auth**: uses built-in `GITHUB_TOKEN` (`packages: read/write` scoped per job) by default. If org package visibility/version APIs require an org-scoped token, set optional Environment secret `GHCR_TOKEN` (least privilege).
+   - Release must be run with explicit owner approval via `confirm_release=true`. No release before independent review and owner authorization.
+
+## Version Derivation & Recovery
+
+- Completed Nexus release records are public Hub releases tagged `nexus-vMAJOR.MINOR.PATCH` with non-sensitive version/digest/status metadata. Drafts, prereleases, malformed matching tags, and unrelated Hub project tags/releases are ignored.
+- `scripts/release_version.py` derives the next patch numerically (`0.1.9` -> `0.1.10`, not lexicographic) and rejects tag collisions. Local checks: `python3 scripts/test_release_version.py`.
+- **Partial-failure recovery**: if version promotion succeeded but `latest`/release recording failed, the immutable `vX.Y.Z` and `sha-<nexus-sha>` tags both exist with the same manifest digest and no completed Hub release record. Re-running the manual release resumes from that verified digest (`resume=true`), updates `latest` to the same digest, and records the release without rebuilding or overwriting immutable tags. Inconsistent tag states (only one tag, mismatched digests, or a pre-existing tag without release) fail closed and require documented owner cleanup before retry.
