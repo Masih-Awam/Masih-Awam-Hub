@@ -6,10 +6,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: nexus-ci-${{ github.ref }}
-  cancel-in-progress: false
-
 env:
   DOCKER_BUILD_RECORD_UPLOAD: "false"
   DOCKER_BUILD_SUMMARY: "false"
@@ -51,6 +47,10 @@ jobs:
           fi
           if [ -z "${NEXUS_SUBMODULE_SSH_KEY}" ]; then
             echo "status=FAIL reason=missing_NEXUS_SUBMODULE_SSH_KEY"
+            exit 1
+          fi
+          if [ "${RUNNER_DEBUG:-}" = "1" ] || [ "${ACTIONS_STEP_DEBUG:-}" = "true" ]; then
+            echo "status=FAIL reason=debug_logging_enabled"
             exit 1
           fi
           echo "status=PASS check=preflight"
@@ -112,6 +112,11 @@ jobs:
         env:
           NEXUS_STEP_PROFILE: web-npm-ci
         run: ./scripts/run-sanitized.sh web-npm-ci -- npm --prefix nexus/web ci --no-audit --no-fund
+
+      - name: Architecture guard
+        env:
+          NEXUS_STEP_PROFILE: architecture
+        run: ./scripts/run-sanitized.sh architecture-guard -- bash -c 'cd nexus && node scripts/check-architecture.mjs --self-test && node scripts/check-architecture.mjs'
 
       - name: Frontend audit
         env:
@@ -196,6 +201,10 @@ jobs:
           fi
           if [ -z "${NEXUS_SUBMODULE_SSH_KEY}" ]; then
             echo "status=FAIL reason=missing_NEXUS_SUBMODULE_SSH_KEY"
+            exit 1
+          fi
+          if [ "${RUNNER_DEBUG:-}" = "1" ] || [ "${ACTIONS_STEP_DEBUG:-}" = "true" ]; then
+            echo "status=FAIL reason=debug_logging_enabled"
             exit 1
           fi
           echo "status=PASS check=preflight arch=${{ matrix.arch }}"

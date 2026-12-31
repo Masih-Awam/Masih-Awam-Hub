@@ -93,14 +93,26 @@ def run_fixture(run_id, sha, **overrides):
         "head_sha": sha,
         "head_branch": "main",
         "created_at": "2026-12-27T12:45:43Z",
+        "run_attempt": 1,
         "repository": {"full_name": rce.DEFAULT_REPO},
     }
     run.update(overrides)
     return run
 
 
+def step_fixture(name, **overrides):
+    step = {"name": name, "status": "completed", "conclusion": "success"}
+    step.update(overrides)
+    return step
+
+
 def job_fixture(name, **overrides):
-    job = {"name": name, "status": "completed", "conclusion": "success"}
+    job = {
+        "name": name,
+        "status": "completed",
+        "conclusion": "success",
+        "steps": [step_fixture(step) for step in sorted(rce.REQUIRED_STEPS[name])],
+    }
     job.update(overrides)
     return job
 
@@ -127,7 +139,17 @@ class FakeApi:
         if match:
             if self.jobs_status != 200:
                 return rce.ApiResponse(self.jobs_status, None)
-            return rce.ApiResponse(200, {"jobs": self.jobs.get(int(match.group(1)), [])})
+            run_id = int(match.group(1))
+            run = next((item for item in self.runs if item.get("id") == run_id), {})
+            jobs = []
+            for original in self.jobs.get(run_id, []):
+                job = dict(original)
+                job.setdefault("run_id", run_id)
+                job.setdefault("head_sha", run.get("head_sha"))
+                job.setdefault("head_branch", run.get("head_branch", "main"))
+                job.setdefault("run_attempt", run.get("run_attempt", 1))
+                jobs.append(job)
+            return rce.ApiResponse(200, {"jobs": jobs})
         raise AssertionError(f"unexpected API URL: {url}")
 
 
@@ -308,6 +330,124 @@ class ReleaseCiEvidenceTests(unittest.TestCase):
                     self.assertFalse(result.ok)
                     self.assertEqual(result.reason, reason)
 
+    def test_required_step_failures_and_missing_architecture_gate_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base = base_repo(tmp)
+            candidate = apply_release_only(repo)
+            architecture_step = "Architecture guard"
+            cases = []
+            missing_arch = [
+                job_fixture("Static Gates & Tests (Rust + Web)",
+                            steps=[step_fixture(s) for s in sorted(
+                                rce.REQUIRED_STEPS["Static Gates & Tests (Rust + Web)"]
+                                - {architecture_step}
+                            )])
+                if job["name"] == "Static Gates & Tests (Rust + Web)"
+                else job
+                for job in jobs_fixture()
+            ]
+            cases.append(("missing_architecture_step", missing_arch, "ci_job_steps_missing"))
+            failed_arch = [
+                job_fixture(
+                    name,
+                    steps=[
+                        step_fixture(s, conclusion="failure")
+                        if s == architecture_step and name == "Static Gates & Tests (Rust + Web)"
+                        else step_fixture(s)
+                        for s in sorted(rce.REQUIRED_STEPS[name])
+                    ],
+                )
+                for name in sorted(rce.EXPECTED_JOBS)
+            ]
+            cases.append(("failed_architecture_step", failed_arch, "ci_job_steps_failed"))
+            incomplete_step = [
+                job_fixture(
+                    name,
+                    steps=[
+                        step_fixture(s, status="in_progress", conclusion=None)
+                        if s == "Rust tests" and name == "Static Gates & Tests (Rust + Web)"
+                        else step_fixture(s)
+                        for s in sorted(rce.REQUIRED_STEPS[name])
+                    ],
+                )
+                for name in sorted(rce.EXPECTED_JOBS)
+            ]
+            cases.append(("incomplete_step", incomplete_step, "ci_job_steps_incomplete"))
+            missing_runtime_step = [
+                job_fixture(
+                    name,
+                    steps=[
+                        step_fixture(s)
+                        for s in sorted(rce.REQUIRED_STEPS[name] - {"Trivy scan exact native image (fixable HIGH/CRITICAL policy)"})
+                    ],
+                )
+                if name == "Native Build, Scan & Runtime (arm64)"
+                else job
+                for name, job in ((n, job_fixture(n)) for n in sorted(rce.EXPECTED_JOBS))
+            ]
+            cases.append(("missing_runtime_scan_step", missing_runtime_step, "ci_job_steps_missing"))
+            bad_binding = [
+                job_fixture(name, head_sha="0" * 40 if name == rce.RUNTIME_AMD64_JOB else None)
+                for name in sorted(rce.EXPECTED_JOBS)
+            ]
+            for job in bad_binding:
+                if job.get("head_sha") is None:
+                    del job["head_sha"]
+            cases.append(("job_binding_mismatch", bad_binding, "ci_jobs_binding_mismatch"))
+            for name, jobs, reason in cases:
+                with self.subTest(name=name):
+                    api = FakeApi([run_fixture(40, base)], {"40": jobs})
+                    result = self.verify(repo, candidate, api)
+                    self.assertFalse(result.ok, name)
+                    self.assertEqual(result.reason, reason)
+
+    def test_stale_ancestor_failed_or_in_progress_evidence_not_bypassed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base = base_repo(tmp)
+            candidate = apply_release_only(repo)
+            cases = [
+                (
+                    "newer_ancestor_in_progress_overrides_old_success",
+                    [
+                        run_fixture(51, base, status="in_progress", conclusion=None,
+                                    created_at="2026-12-27T13:00:00Z"),
+                        run_fixture(50, base, created_at="2026-12-27T12:50:00Z"),
+                    ],
+                    "ci_run_incomplete",
+                ),
+                (
+                    "newer_ancestor_failed_overrides_old_success",
+                    [
+                        run_fixture(53, base, conclusion="failure",
+                                    created_at="2026-12-27T13:00:00Z"),
+                        run_fixture(52, base, created_at="2026-12-27T12:50:00Z"),
+                    ],
+                    "ci_run_not_successful",
+                ),
+            ]
+            for name, runs, reason in cases:
+                with self.subTest(name=name):
+                    api = FakeApi(runs, {str(r["id"]): jobs_fixture() for r in runs})
+                    result = self.verify(repo, candidate, api)
+                    self.assertFalse(result.ok)
+                    self.assertEqual(result.reason, reason)
+
+    def test_changed_release_helper_is_allowed_but_ci_input_change_is_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base = base_repo(tmp)
+            repo.write("scripts/release_registry.py", "# release helper\n")
+            candidate = repo.commit("release helper change", {"nexus": NEXUS_A})
+            api = FakeApi([run_fixture(60, base)], {"60": jobs_fixture()})
+            result = self.verify(repo, candidate, api)
+            self.assertTrue(result.ok, result.reason)
+            self.assertEqual(result.changed_paths, ["scripts/release_registry.py"])
+            repo.write("scripts/trivy_scan.py", "# shared scanner change\n")
+            candidate2 = repo.commit("shared scanner change", {"nexus": NEXUS_A})
+            api = FakeApi([run_fixture(61, base)], {"61": jobs_fixture()})
+            result = self.verify(repo, candidate2, api)
+            self.assertFalse(result.ok)
+            self.assertEqual(result.reason, "ci_input_changed")
+
     def test_api_errors_invalid_identity_and_missing_history_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo, base = base_repo(tmp)
@@ -330,6 +470,8 @@ class ReleaseCiEvidenceTests(unittest.TestCase):
                 run_fixture(31, base, event="push"),
                 run_fixture(31, base, head_branch="feature"),
                 run_fixture(31, base, repository={"full_name": "other/repo"}),
+                run_fixture(31, base, run_attempt=0),
+                run_fixture(31, base, created_at="not-a-timestamp"),
             ):
                 with self.subTest(bad_run=bad_run.get("name")):
                     api = FakeApi([bad_run], {"31": jobs_fixture()})

@@ -17,25 +17,78 @@ import sys
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 DEFAULT_REPO = "Masih-Awam/Masih-Awam-Hub"
 WORKFLOW_NAME = "Nexus CI Verification"
 WORKFLOW_PATH = ".github/workflows/ci.yml"
-EXPECTED_JOBS = frozenset(
-    {
-        "Static Gates & Tests (Rust + Web)",
-        "Native Build, Scan & Runtime (amd64)",
-        "Native Build, Scan & Runtime (arm64)",
-    }
-)
+QUALITY_JOB = "Static Gates & Tests (Rust + Web)"
+RUNTIME_AMD64_JOB = "Native Build, Scan & Runtime (amd64)"
+RUNTIME_ARM64_JOB = "Native Build, Scan & Runtime (arm64)"
+EXPECTED_JOBS = frozenset({QUALITY_JOB, RUNTIME_AMD64_JOB, RUNTIME_ARM64_JOB})
+REQUIRED_STEPS = {
+    QUALITY_JOB: frozenset(
+        {
+            "Enforce trusted ref and required environment secret (fail-closed)",
+            "Checkout Hub metadata",
+            "Run log-leak canary check",
+            "Checkout pinned private Nexus submodule",
+            "Detach submodule at exact gitlink SHA",
+            "Setup Node.js 24 (explicitly no cache)",
+            "Install pinned Rust toolchain (composition only)",
+            "Install frontend dependencies deterministically",
+            "Frontend audit",
+            "Frontend lint",
+            "Frontend build",
+            "Frontend tests",
+            "Architecture guard",
+            "Rust format check",
+            "Rust clippy (warnings denied)",
+            "Rust locked release build",
+            "Rust tests",
+            "Install cargo-audit",
+            "Rust dependency security audit (locked)",
+            "Purge private runner-local logs",
+        }
+    ),
+    RUNTIME_AMD64_JOB: frozenset(
+        {
+            "Enforce trusted ref and required environment secret (fail-closed)",
+            "Checkout Hub metadata",
+            "Checkout pinned private Nexus submodule",
+            "Detach submodule at exact gitlink SHA",
+            "Build one native Nexus image (no cache/records/provenance)",
+            "Trivy scan exact native image (fixable HIGH/CRITICAL policy)",
+            "Native container identity, DB migration, legacy fixture and backup smoke",
+            "Purge private runner-local logs",
+        }
+    ),
+    RUNTIME_ARM64_JOB: frozenset(
+        {
+            "Enforce trusted ref and required environment secret (fail-closed)",
+            "Checkout Hub metadata",
+            "Checkout pinned private Nexus submodule",
+            "Detach submodule at exact gitlink SHA",
+            "Build one native Nexus image (no cache/records/provenance)",
+            "Trivy scan exact native image (fixable HIGH/CRITICAL policy)",
+            "Native container identity, DB migration, legacy fixture and backup smoke",
+            "Purge private runner-local logs",
+        }
+    ),
+}
 RELEASE_ONLY_PATHS = frozenset(
     {
         ".github/workflows/release.yml",
+        "AGENTS.md",
         "scripts/ghcr_bootstrap.py",
         "scripts/test_ghcr_bootstrap.py",
         "scripts/release_version.py",
         "scripts/test_release_version.py",
+        "scripts/release_registry.py",
+        "scripts/test_release_registry.py",
+        "scripts/release_cleanup.py",
+        "scripts/test_release_cleanup.py",
         "README.md",
         "scripts/release_ci_evidence.py",
         "scripts/test_release_ci_evidence.py",
@@ -160,6 +213,13 @@ def validate_run_identity(run, repo):
         return False
     if not isinstance(run.get("created_at"), str) or not run["created_at"]:
         return False
+    try:
+        datetime.fromisoformat(run["created_at"].replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    run_attempt = run.get("run_attempt")
+    if isinstance(run_attempt, bool) or not isinstance(run_attempt, int) or run_attempt < 1:
+        return False
     repository = run.get("repository")
     if not isinstance(repository, dict) or repository.get("full_name") != repo:
         return False
@@ -191,7 +251,7 @@ def list_jobs(api_get, api_base, repo, run_id, token):
     return failure("ci_jobs_incomplete"), []
 
 
-def validate_jobs(jobs):
+def validate_jobs(jobs, *, run_id, run_sha, run_attempt):
     if any(
         not isinstance(job, dict)
         or not isinstance(job.get("name"), str)
@@ -207,10 +267,37 @@ def validate_jobs(jobs):
         return "ci_jobs_unexpected"
     if len(jobs) != len(EXPECTED_JOBS) or len(names_set) != len(names):
         return "ci_jobs_invalid_response"
+    for job in jobs:
+        if (
+            job.get("run_id") != run_id
+            or job.get("head_sha") != run_sha
+            or job.get("head_branch") != "main"
+            or job.get("run_attempt") != run_attempt
+        ):
+            return "ci_jobs_binding_mismatch"
     if any(job.get("status") != "completed" for job in jobs):
         return "ci_jobs_incomplete"
     if any(job.get("conclusion") not in SUCCESS_CONCLUSIONS for job in jobs):
         return "ci_jobs_failed"
+    for job in jobs:
+        steps = job.get("steps")
+        if not isinstance(steps, list) or any(not isinstance(step, dict) for step in steps):
+            return "ci_job_steps_invalid"
+        by_name = {}
+        for step in steps:
+            name = step.get("name")
+            if not isinstance(name, str) or not name:
+                return "ci_job_steps_invalid"
+            by_name.setdefault(name, []).append(step)
+        for required in REQUIRED_STEPS[job["name"]]:
+            matches = by_name.get(required, [])
+            if len(matches) != 1:
+                return "ci_job_steps_missing"
+            step = matches[0]
+            if step.get("status") != "completed":
+                return "ci_job_steps_incomplete"
+            if step.get("conclusion") not in SUCCESS_CONCLUSIONS:
+                return "ci_job_steps_failed"
     return None
 
 
@@ -327,7 +414,12 @@ def verify_ci_evidence(
     jobs_error, jobs = list_jobs(api_get, api_base, repo, run_id, token)
     if jobs_error:
         return failure(jobs_error.reason, run_id, run_sha)
-    job_problem = validate_jobs(jobs)
+    job_problem = validate_jobs(
+        jobs,
+        run_id=run_id,
+        run_sha=run_sha,
+        run_attempt=selected["run_attempt"],
+    )
     if job_problem:
         return failure(job_problem, run_id, run_sha)
 

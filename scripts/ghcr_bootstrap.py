@@ -401,8 +401,8 @@ def default_run_command(command):
     result = subprocess.run(
         command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
     )
-    if result.stdout:
-        print(result.stdout, file=sys.stderr, flush=True)
+    # Raw registry/Docker output is returned only for fixed-token classification;
+    # it is never written to stdout/stderr or public workflow logs.
     return result.returncode, result.stdout
 
 
