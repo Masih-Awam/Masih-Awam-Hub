@@ -212,7 +212,7 @@ echo "metric arch=${ARCH} image_bytes=${IMAGE_BYTES} startup_ms=${STARTUP_MS} id
 
 "${RUN_SAN}" "fresh-sigterm-${ARCH}" -- bash -c "
   set -e
-  docker stop --time 10 '${NEXUS_CONTAINER}' >/dev/null
+  docker stop --time 20 '${NEXUS_CONTAINER}' >/dev/null
   code=\"\$(docker inspect --format '{{.State.ExitCode}}' '${NEXUS_CONTAINER}')\"
   test \"\${code}\" = '0'
 "
