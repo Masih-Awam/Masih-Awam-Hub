@@ -292,7 +292,7 @@ jobs:
 
   stage-amd64:
     name: Build, Scan, Runtime-Verify & Stage (amd64)
-    if: always() && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' && needs.preflight.outputs.resume != 'true' && (needs.bootstrap.result == 'success' || needs.bootstrap.result == 'skipped')
+    if: always() && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' && (needs.bootstrap.result == 'success' || needs.bootstrap.result == 'skipped')
     needs: [preflight, bootstrap]
     environment: nexus-release
     permissions:
@@ -335,7 +335,15 @@ jobs:
           fi
           ./scripts/run-sanitized.sh nexus-checkout -- git -C nexus checkout --detach "${PINNED_SHA}"
 
+      - name: Log in to private GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GHCR_TOKEN || github.token }}
+
       - name: Build one native Nexus image (no cache/records/provenance)
+        if: needs.preflight.outputs.resume != 'true'
         env:
           NEXUS_STEP_PROFILE: docker-build
           NEXUS_STEP_ARCH: amd64
@@ -353,6 +361,25 @@ jobs:
           IMAGE_BYTES="$(docker image inspect --format '{{.Size}}' "local/nexus:${ARCH}")"
           echo "metric arch=${ARCH} image_bytes=${IMAGE_BYTES} version=${VERSION}"
 
+      - name: Pull and validate exact resumed digest image
+        if: needs.preflight.outputs.resume == 'true'
+        env:
+          NEXUS_STEP_PROFILE: structured
+          ARCH: amd64
+          PINNED_SHA: ${{ needs.preflight.outputs.pinned_sha }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          RESUME_ARCH_DIGEST: ${{ needs.preflight.outputs.resume_amd64_digest }}
+        run: |
+          set -euo pipefail
+          ./scripts/run-sanitized.sh "resume-pull-${ARCH}" -- \
+            python3 scripts/release_registry.py pull-resume \
+              --repo "ghcr.io/${REGISTRY_ORG}/${PACKAGE}" \
+              --digest "${RESUME_ARCH_DIGEST}" \
+              --arch "${ARCH}" \
+              --local-tag "local/nexus:${ARCH}" \
+              --pinned-sha "${PINNED_SHA}" \
+              --version "${VERSION}"
+
       - name: Trivy scan exact native image (fail on CRITICAL/fixable HIGH)
         env:
           ARCH: amd64
@@ -368,14 +395,8 @@ jobs:
           ARCH: amd64
         run: ./scripts/verify-runtime.sh "${ARCH}" nexus
 
-      - name: Log in to private GHCR
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GHCR_TOKEN || github.token }}
-
       - name: Stage and verify exact native digest
+        if: needs.preflight.outputs.resume != 'true'
         id: stage
         env:
           NEXUS_STEP_PROFILE: structured
@@ -400,7 +421,7 @@ jobs:
 
   stage-arm64:
     name: Build, Scan, Runtime-Verify & Stage (arm64)
-    if: always() && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' && needs.preflight.outputs.resume != 'true' && (needs.bootstrap.result == 'success' || needs.bootstrap.result == 'skipped')
+    if: always() && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' && (needs.bootstrap.result == 'success' || needs.bootstrap.result == 'skipped')
     needs: [preflight, bootstrap]
     environment: nexus-release
     permissions:
@@ -443,7 +464,15 @@ jobs:
           fi
           ./scripts/run-sanitized.sh nexus-checkout -- git -C nexus checkout --detach "${PINNED_SHA}"
 
+      - name: Log in to private GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GHCR_TOKEN || github.token }}
+
       - name: Build one native Nexus image (no cache/records/provenance)
+        if: needs.preflight.outputs.resume != 'true'
         env:
           NEXUS_STEP_PROFILE: docker-build
           NEXUS_STEP_ARCH: arm64
@@ -461,6 +490,25 @@ jobs:
           IMAGE_BYTES="$(docker image inspect --format '{{.Size}}' "local/nexus:${ARCH}")"
           echo "metric arch=${ARCH} image_bytes=${IMAGE_BYTES} version=${VERSION}"
 
+      - name: Pull and validate exact resumed digest image
+        if: needs.preflight.outputs.resume == 'true'
+        env:
+          NEXUS_STEP_PROFILE: structured
+          ARCH: arm64
+          PINNED_SHA: ${{ needs.preflight.outputs.pinned_sha }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          RESUME_ARCH_DIGEST: ${{ needs.preflight.outputs.resume_arm64_digest }}
+        run: |
+          set -euo pipefail
+          ./scripts/run-sanitized.sh "resume-pull-${ARCH}" -- \
+            python3 scripts/release_registry.py pull-resume \
+              --repo "ghcr.io/${REGISTRY_ORG}/${PACKAGE}" \
+              --digest "${RESUME_ARCH_DIGEST}" \
+              --arch "${ARCH}" \
+              --local-tag "local/nexus:${ARCH}" \
+              --pinned-sha "${PINNED_SHA}" \
+              --version "${VERSION}"
+
       - name: Trivy scan exact native image (fail on CRITICAL/fixable HIGH)
         env:
           ARCH: arm64
@@ -476,14 +524,8 @@ jobs:
           ARCH: arm64
         run: ./scripts/verify-runtime.sh "${ARCH}" nexus
 
-      - name: Log in to private GHCR
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GHCR_TOKEN || github.token }}
-
       - name: Stage and verify exact native digest
+        if: needs.preflight.outputs.resume != 'true'
         id: stage
         env:
           NEXUS_STEP_PROFILE: structured
@@ -508,7 +550,7 @@ jobs:
 
   publish:
     name: Publish Immutable Version, Update Latest & Record Release
-    if: always() && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' && (needs.bootstrap.result == 'success' || needs.bootstrap.result == 'skipped') && (needs.preflight.outputs.resume == 'true' || (needs.stage-amd64.result == 'success' && needs.stage-arm64.result == 'success'))
+    if: always() && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' && (needs.bootstrap.result == 'success' || needs.bootstrap.result == 'skipped') && needs.stage-amd64.result == 'success' && needs.stage-arm64.result == 'success'
     needs: [preflight, bootstrap, stage-amd64, stage-arm64]
     environment: nexus-release
     permissions:

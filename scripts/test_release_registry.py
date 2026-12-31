@@ -136,6 +136,24 @@ class FakeRegistry:
         self.commands.append(list(command))
         if self.inspect_failure is not None and command[:2] == ["docker", "buildx"]:
             return 1, self.inspect_failure
+        if command[:2] == ["docker", "pull"]:
+            ref = command[2]
+            digest = ref.split("@", 1)[1] if "@" in ref else ""
+            image = self.images.get(digest)
+            if image is None:
+                return 1, "manifest unknown " + SECRET
+            self.local_images[ref] = {
+                "Os": "linux",
+                "Architecture": image["arch"],
+                "Config": {"Labels": dict(image["labels"])},
+            }
+            return 0, ""
+        if command[:2] == ["docker", "tag"]:
+            source, target = command[2], command[3]
+            if source not in self.local_images:
+                return 1, "no such image " + SECRET
+            self.local_images[target] = self.local_images[source]
+            return 0, ""
         if command[:3] == ["docker", "image", "inspect"]:
             name = command[3]
             if name not in self.local_images:
@@ -422,6 +440,21 @@ class ReleaseRegistryTests(unittest.TestCase):
                 self.assertNotIn(SECRET, out)
                 self.assertNotIn("resume=false", out)
 
+        mixed_errors = [
+            lambda ref: f"ERROR: {ref}: not found\nERROR: denied: authentication required\n",
+            lambda ref: f"ERROR: failed to authorize: 401 Unauthorized\nERROR: {ref}: not found\n",
+            lambda ref: f"ERROR: docker daemon not running\nERROR: {ref}: manifest unknown\n",
+            lambda ref: f"ERROR: {ref}: not found\nWarning: something else\n",
+        ]
+        for maker in mixed_errors:
+            with self.subTest(mixed=maker("REF")):
+                registry = FakeRegistry()
+                registry.absent_output = maker
+                code, out = self.run_main(self.plan_args(), registry)
+                self.assertEqual(code, 1, out)
+                self.assertIn("status=FAIL reason=registry_inspect_failed_", out)
+                self.assertNotIn("resume=false", out)
+
     def test_stage_happy_path_validates_local_and_remote_labels_by_digest(self):
         registry = FakeRegistry()
         registry.add_local_image("local/nexus:amd64", "amd64")
@@ -507,6 +540,66 @@ class ReleaseRegistryTests(unittest.TestCase):
         )
         self.assertEqual(code, 1)
         self.assertIn("staging_digest_unparseable", output)
+        self.assertNotIn(SECRET, output)
+
+    def test_pull_resume_pulls_exact_digest_checks_labels_arch_and_tags_local(self):
+        registry = FakeRegistry()
+        digest = registry.add_image("amd64")
+        code, output = self.run_main(
+            [
+                "pull-resume", "--repo", REPO, "--digest", digest,
+                "--arch", "amd64", "--local-tag", "local/nexus:amd64",
+                "--pinned-sha", SHA, "--version", VERSION,
+            ],
+            registry,
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("status=PASS check=resume_image_prepared arch=amd64", output)
+        self.assertIn(f"{REPO}@{digest}", registry.local_images)
+        self.assertIn("local/nexus:amd64", registry.local_images)
+        pull_cmds = [c for c in registry.commands if c[:2] == ["docker", "pull"]]
+        self.assertEqual(pull_cmds, [["docker", "pull", f"{REPO}@{digest}"]])
+
+        registry = FakeRegistry()
+        bad_version = registry.add_image("amd64", label_version="9.9.9")
+        code, output = self.run_main(
+            [
+                "pull-resume", "--repo", REPO, "--digest", bad_version,
+                "--arch", "amd64", "--local-tag", "local/nexus:amd64",
+                "--pinned-sha", SHA, "--version", VERSION,
+            ],
+            registry,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("local_image_labels_mismatch", output)
+        self.assertFalse(any(c[:2] == ["docker", "tag"] for c in registry.commands))
+
+        registry = FakeRegistry()
+        wrong_arch = registry.add_image("arm64")
+        code, output = self.run_main(
+            [
+                "pull-resume", "--repo", REPO, "--digest", wrong_arch,
+                "--arch", "amd64", "--local-tag", "local/nexus:amd64",
+                "--pinned-sha", SHA, "--version", VERSION,
+            ],
+            registry,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("local_image_arch_mismatch", output)
+        self.assertFalse(any(c[:2] == ["docker", "tag"] for c in registry.commands))
+
+        registry = FakeRegistry()
+        missing = "sha256:" + "f" * 64
+        code, output = self.run_main(
+            [
+                "pull-resume", "--repo", REPO, "--digest", missing,
+                "--arch", "amd64", "--local-tag", "local/nexus:amd64",
+                "--pinned-sha", SHA, "--version", VERSION,
+            ],
+            registry,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("resume_pull_failed", output)
         self.assertNotIn(SECRET, output)
 
     def test_publish_fresh_binds_job_digests_and_updates_latest_by_digest(self):

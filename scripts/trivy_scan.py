@@ -13,8 +13,10 @@ import os
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from datetime import datetime
@@ -25,6 +27,31 @@ MAX_REPORT_BYTES = 64 * 1024 * 1024
 STEP_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 ARCH_RE = re.compile(r"^(amd64|arm64)$")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+EXPECTED_ELF_MACHINE = {"amd64": 62, "arm64": 183}
+ARCHES = ("amd64", "arm64")
+EXPECTED_SCRATCH_DIRS = {
+    "dev",
+    "dev/pts",
+    "dev/shm",
+    "etc",
+    "etc/ssl",
+    "etc/ssl/certs",
+    "proc",
+    "sys",
+    "usr",
+    "usr/local",
+    "usr/local/bin",
+}
+EXPECTED_SCRATCH_RUNTIME = {
+    ".dockerenv",
+    "dev/console",
+    "etc/hostname",
+    "etc/hosts",
+    "etc/mtab",
+    "etc/resolv.conf",
+}
+EXPECTED_NEXUS_PATH = "usr/local/bin/nexus"
+EXPECTED_CA_PATH = "etc/ssl/certs/ca-certificates.crt"
 
 
 class ReportError(Exception):
@@ -44,7 +71,157 @@ def _require_digest(value, field):
     return value
 
 
-def validate_report_metadata(data, expected_image, local_image):
+def _parse_static_elf(data, expected_arch):
+    if len(data) < 64 or data[:4] != b"\x7fELF":
+        raise ReportError("trivy_scratch_binary_invalid", "elf_magic")
+    if data[4] != 2 or data[5] != 1:
+        raise ReportError("trivy_scratch_binary_invalid", "elf_class_endian")
+    machine = struct.unpack_from("<H", data, 18)[0]
+    if machine != EXPECTED_ELF_MACHINE[expected_arch]:
+        raise ReportError("trivy_scratch_arch_mismatch", "elf_machine")
+    phoff = struct.unpack_from("<Q", data, 32)[0]
+    phentsize = struct.unpack_from("<H", data, 54)[0]
+    phnum = struct.unpack_from("<H", data, 56)[0]
+    if phentsize < 56 or phnum > 256 or phoff + phentsize * phnum > len(data):
+        raise ReportError("trivy_scratch_binary_invalid", "program_headers")
+    dynamic_sections = []
+    for index in range(phnum):
+        offset = phoff + index * phentsize
+        p_type = struct.unpack_from("<I", data, offset)[0]
+        if p_type == 3:  # PT_INTERP
+            raise ReportError("trivy_scratch_binary_invalid", "dynamic_interpreter")
+        if p_type == 2:  # PT_DYNAMIC
+            p_offset = struct.unpack_from("<Q", data, offset + 8)[0]
+            p_filesz = struct.unpack_from("<Q", data, offset + 32)[0]
+            dynamic_sections.append((p_offset, p_filesz))
+    for p_offset, p_filesz in dynamic_sections:
+        if p_filesz % 16 != 0 or p_offset + p_filesz > len(data):
+            raise ReportError("trivy_scratch_binary_invalid", "dynamic_section")
+        pos = p_offset
+        while pos + 16 <= p_offset + p_filesz:
+            tag, _value = struct.unpack_from("<QQ", data, pos)
+            if tag == 0:
+                break
+            if tag == 1:  # DT_NEEDED
+                raise ReportError("trivy_scratch_binary_invalid", "dynamic_library")
+            pos += 16
+
+
+def verify_expected_scratch_inventory(image, expected_arch):
+    """Independently verify the expected minimal Nexus scratch rootfs contract."""
+    if not image or any(ch in image for ch in "\r\n"):
+        raise ReportError("trivy_scratch_inventory_unavailable", "image")
+    try:
+        created = subprocess.run(
+            ["docker", "create", image],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise ReportError("trivy_scratch_inventory_unavailable", "create") from None
+    if created.returncode != 0:
+        raise ReportError("trivy_scratch_inventory_unavailable", "create")
+    container_id = created.stdout.strip()
+    if not re.fullmatch(r"[0-9a-f]{12,64}", container_id):
+        raise ReportError("trivy_scratch_inventory_unavailable", "container_id")
+    proc = None
+    try:
+        try:
+            proc = subprocess.Popen(
+                ["docker", "export", container_id],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            raise ReportError("trivy_scratch_inventory_unavailable", "export") from None
+        found_nexus = False
+        found_ca = False
+        try:
+            with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
+                seen = 0
+                for member in archive:
+                    seen += 1
+                    if seen > 64:
+                        raise ReportError("trivy_scratch_inventory_mismatch", "too_many_entries")
+                    name = member.name
+                    while name.startswith("./"):
+                        name = name[2:]
+                    if name in ("", "."):
+                        continue
+                    if member.isdir():
+                        if name not in EXPECTED_SCRATCH_DIRS:
+                            raise ReportError("trivy_scratch_inventory_mismatch", "unexpected_dir")
+                        continue
+                    if name in EXPECTED_SCRATCH_RUNTIME:
+                        continue
+                    if name == EXPECTED_NEXUS_PATH:
+                        if found_nexus or not member.isfile() or member.size > 128 * 1024 * 1024:
+                            raise ReportError("trivy_scratch_binary_invalid", "nexus")
+                        if not (member.mode & 0o111):
+                            raise ReportError("trivy_scratch_binary_invalid", "mode")
+                        extracted = archive.extractfile(member)
+                        if extracted is None:
+                            raise ReportError("trivy_scratch_binary_invalid", "read")
+                        _parse_static_elf(extracted.read(), expected_arch)
+                        found_nexus = True
+                        continue
+                    if name == EXPECTED_CA_PATH:
+                        if found_ca or not member.isfile() or not (0 < member.size < 4 * 1024 * 1024):
+                            raise ReportError("trivy_scratch_ca_invalid", "ca")
+                        extracted = archive.extractfile(member)
+                        if extracted is None:
+                            raise ReportError("trivy_scratch_ca_invalid", "read")
+                        ca_data = extracted.read()
+                        if b"-----BEGIN CERTIFICATE-----" not in ca_data:
+                            raise ReportError("trivy_scratch_ca_invalid", "pem")
+                        found_ca = True
+                        continue
+                    raise ReportError("trivy_scratch_inventory_mismatch", "unexpected_entry")
+        except (tarfile.TarError, OSError):
+            raise ReportError("trivy_scratch_inventory_invalid", "tar") from None
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        try:
+            export_rc = proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            raise ReportError("trivy_scratch_inventory_unavailable", "export_timeout") from None
+        if export_rc != 0:
+            raise ReportError("trivy_scratch_inventory_unavailable", "export")
+        if not found_nexus:
+            raise ReportError("trivy_scratch_inventory_mismatch", "missing_nexus")
+        if not found_ca:
+            raise ReportError("trivy_scratch_inventory_mismatch", "missing_ca")
+    finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            proc.wait()
+        try:
+            subprocess.run(
+                ["docker", "rm", "-f", container_id],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def report_has_no_inventory(data):
+    if not isinstance(data, dict):
+        return False
+    if "Results" not in data or data.get("Results") is None:
+        return True
+    results = data.get("Results")
+    return isinstance(results, list) and len(results) == 0
+
+
+def validate_report_metadata(data, expected_image, local_image, expected_arch):
     """Verify target identity, report identity, and complete image metadata.
 
     A missing/null/empty Results list is accepted only after this independent
@@ -99,11 +276,15 @@ def validate_report_metadata(data, expected_image, local_image):
         raise ReportError("trivy_report_schema_invalid", "Metadata.ImageConfig.os")
     if not isinstance(arch, str) or not arch:
         raise ReportError("trivy_report_schema_invalid", "Metadata.ImageConfig.architecture")
+    if os_name != "linux" or arch != expected_arch:
+        raise ReportError("trivy_report_arch_mismatch", "Metadata.ImageConfig")
     rootfs = image_config.get("rootfs")
     if not isinstance(rootfs, dict) or rootfs.get("diff_ids") != diff_ids:
         raise ReportError("trivy_report_schema_invalid", "Metadata.ImageConfig.rootfs")
     if not isinstance(local_image, dict):
         raise ReportError("trivy_local_image_metadata_invalid", "local")
+    if local_image.get("Os") != "linux" or local_image.get("Architecture") != expected_arch:
+        raise ReportError("trivy_local_image_arch_mismatch", "local")
     if image_id != local_image.get("ImageID"):
         raise ReportError("trivy_report_image_metadata_mismatch", "ImageID")
     if os_name != local_image.get("Os"):
@@ -114,8 +295,17 @@ def validate_report_metadata(data, expected_image, local_image):
         raise ReportError("trivy_report_image_metadata_mismatch", "DiffIDs")
 
 
-def evaluate_report(data, expected_image, local_image):
+def evaluate_report(
+    data,
+    expected_image,
+    local_image,
+    expected_arch,
+    *,
+    scratch_inventory_verified=False,
+):
     """Validate a Trivy JSON report and return policy counts."""
+    if expected_arch not in ARCHES:
+        raise ReportError("trivy_report_schema_invalid", "arch")
     if not isinstance(data, dict):
         raise ReportError("trivy_report_schema_invalid", "root")
     schema_version = data.get("SchemaVersion")
@@ -130,26 +320,34 @@ def evaluate_report(data, expected_image, local_image):
         raise ReportError("trivy_report_target_mismatch", "ArtifactName")
     if data.get("ArtifactType") != "container_image":
         raise ReportError("trivy_report_schema_invalid", "ArtifactType")
-    validate_report_metadata(data, expected_image, local_image)
+    validate_report_metadata(data, expected_image, local_image, expected_arch)
 
     if "Results" not in data or data.get("Results") is None:
+        if not scratch_inventory_verified:
+            raise ReportError("trivy_report_no_inventory_unexpected", "Results")
         return {
             "critical": 0,
             "fixable_high": 0,
             "unfixed_high": 0,
             "results": 0,
             "inventory": "none",
+            "coverage": "lockfile_audits_required",
+            "assessment": "not_measured",
         }
     results = data.get("Results")
     if not isinstance(results, list):
         raise ReportError("trivy_report_schema_invalid", "Results")
     if not results:
+        if not scratch_inventory_verified:
+            raise ReportError("trivy_report_no_inventory_unexpected", "Results")
         return {
             "critical": 0,
             "fixable_high": 0,
             "unfixed_high": 0,
             "results": 0,
             "inventory": "none",
+            "coverage": "lockfile_audits_required",
+            "assessment": "not_measured",
         }
 
     critical = fixable_high = unfixed_high = 0
@@ -186,6 +384,8 @@ def evaluate_report(data, expected_image, local_image):
         "unfixed_high": unfixed_high,
         "results": len(results),
         "inventory": "present",
+        "coverage": "image_inventory",
+        "assessment": "evaluated",
     }
 
 
@@ -392,7 +592,14 @@ def main(argv=None):
         try:
             data = load_report(report_path)
             local_image = inspect_local_image(args.image)
-            counts = evaluate_report(data, args.image, local_image)
+            if report_has_no_inventory(data):
+                counts = evaluate_report(
+                    data, args.image, local_image, args.arch,
+                    scratch_inventory_verified=True,
+                )
+                verify_expected_scratch_inventory(args.image, args.arch)
+            else:
+                counts = evaluate_report(data, args.image, local_image, args.arch)
         except ReportError as err:
             detail = f" field={err.detail}" if err.detail else ""
             emit(
@@ -405,7 +612,8 @@ def main(argv=None):
             f"scan step={args.step} arch={args.arch} critical={counts['critical']} "
             f"fixable_high={counts['fixable_high']} "
             f"unfixed_high={counts['unfixed_high']} results={counts['results']} "
-            f"inventory={counts['inventory']}"
+            f"inventory={counts['inventory']} coverage={counts['coverage']} "
+            f"assessment={counts['assessment']}"
         )
         if counts["critical"] > 0 or counts["fixable_high"] > 0:
             emit(
@@ -419,7 +627,8 @@ def main(argv=None):
             f"step={args.step} phase=end status=PASS exit=0 duration_s={duration:.1f} "
             f"arch={args.arch} check=trivy_policy critical={counts['critical']} "
             f"fixable_high={counts['fixable_high']} "
-            f"unfixed_high={counts['unfixed_high']}"
+            f"unfixed_high={counts['unfixed_high']} inventory={counts['inventory']} "
+            f"coverage={counts['coverage']} assessment={counts['assessment']}"
         )
         return 0
     except OSError:

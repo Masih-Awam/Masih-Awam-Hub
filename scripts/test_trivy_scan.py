@@ -103,15 +103,61 @@ def local_inspect_json(local=None):
     return json.dumps([doc])
 
 
-FAKE_DOCKER = """#!/usr/bin/env python3
-import os, sys
+FAKE_DOCKER = r"""#!/usr/bin/env python3
+import io, os, struct, sys, tarfile
 args = sys.argv[1:]
+marker = os.environ.get("FAKE_DOCKER_MARKER", "")
+
+def minimal_elf(machine):
+    data = bytearray(64 + 56)
+    data[0:4] = b"\x7fELF"
+    data[4] = 2
+    data[5] = 1
+    struct.pack_into("<H", data, 16, 2)
+    struct.pack_into("<H", data, 18, machine)
+    struct.pack_into("<I", data, 20, 1)
+    struct.pack_into("<Q", data, 32, 64)
+    struct.pack_into("<H", data, 54, 56)
+    struct.pack_into("<H", data, 56, 1)
+    struct.pack_into("<I", data, 64, 1)
+    return bytes(data)
+
 if len(args) >= 2 and args[0] == "image" and args[1] == "inspect":
     local = os.environ.get("FAKE_DOCKER_LOCAL_IMAGE")
     if not local:
-        print("local inspect failed " + os.environ.get("FAKE_DOCKER_MARKER", ""), file=sys.stderr)
+        print("local inspect failed " + marker, file=sys.stderr)
         raise SystemExit(2)
     print(local)
+    raise SystemExit(0)
+if len(args) >= 2 and args[0] == "create":
+    mode = os.environ.get("FAKE_DOCKER_INVENTORY_MODE", "nexus")
+    if mode == "unavailable":
+        print("create failed " + marker, file=sys.stderr)
+        raise SystemExit(1)
+    print("a" * 64)
+    raise SystemExit(0)
+if len(args) >= 2 and args[0] == "export":
+    mode = os.environ.get("FAKE_DOCKER_INVENTORY_MODE", "nexus")
+    if mode == "unavailable":
+        print("export failed " + marker, file=sys.stderr)
+        raise SystemExit(1)
+    machine = 183 if mode == "wrong_arch" else 62
+    elf = minimal_elf(machine)
+    with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as tf:
+        def add_file(name, data, mode=0o644):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mode = mode
+            tf.addfile(info, io.BytesIO(data))
+        add_file(".dockerenv", b"")
+        add_file("etc/hostname", b"container")
+        add_file("usr/local/bin/nexus", elf, 0o555)
+        add_file("etc/ssl/certs/ca-certificates.crt",
+                 b"-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n")
+        if mode == "non_scratch":
+            add_file("usr/bin/sh", b"not-a-real-shell")
+    raise SystemExit(0)
+if len(args) >= 3 and args[0:2] == ["rm", "-f"]:
     raise SystemExit(0)
 mount = None
 for i, value in enumerate(args):
@@ -124,7 +170,6 @@ if mount is None:
     raise SystemExit(2)
 report_path = os.path.join(mount, "report.json")
 mode = os.environ.get("FAKE_DOCKER_MODE", "valid")
-marker = os.environ.get("FAKE_DOCKER_MARKER", "")
 payload = os.environ.get("FAKE_DOCKER_PAYLOAD", "")
 if marker:
     print(f"noise {marker} /private/path/source.rs", file=sys.stderr)
@@ -151,6 +196,8 @@ else:
 """
 
 
+
+
 class TrivyReportTests(unittest.TestCase):
     def run_helper(self, tmp, log_root, *, mode="valid", payload=None, local=None,
                    marker=MARKER, extra_env=None):
@@ -167,6 +214,7 @@ class TrivyReportTests(unittest.TestCase):
                 "FAKE_DOCKER_MODE": mode,
                 "FAKE_DOCKER_MARKER": marker,
                 "FAKE_DOCKER_LOCAL_IMAGE": local_inspect_json(local),
+                "FAKE_DOCKER_INVENTORY_MODE": "nexus",
             }
         )
         if payload is not None:
@@ -204,13 +252,18 @@ class TrivyReportTests(unittest.TestCase):
             "Architecture": fixture["Metadata"]["ImageConfig"]["architecture"],
             "DiffIDs": fixture["Metadata"]["DiffIDs"],
         }
-        counts = trivy_scan.evaluate_report(fixture, fixture["ArtifactName"], local)
+        counts = trivy_scan.evaluate_report(
+            fixture, fixture["ArtifactName"], local, "amd64",
+            scratch_inventory_verified=True,
+        )
         self.assertEqual(counts, {
             "critical": 0,
             "fixable_high": 0,
             "unfixed_high": 0,
             "results": 0,
             "inventory": "none",
+            "coverage": "lockfile_audits_required",
+            "assessment": "not_measured",
         })
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as log_root:
             result = self.run_helper(tmp, log_root, payload=fixture, local=local)
@@ -227,9 +280,17 @@ class TrivyReportTests(unittest.TestCase):
                              results_mode="null" if mode == "null" else "absent")
                 if mode == "empty":
                     doc["Results"] = []
-                counts = trivy_scan.evaluate_report(doc, IMAGE, LOCAL_IMAGE)
+                counts = trivy_scan.evaluate_report(
+                    doc, IMAGE, LOCAL_IMAGE, "amd64", scratch_inventory_verified=True
+                )
                 self.assertEqual(counts["results"], 0)
                 self.assertEqual(counts["inventory"], "none")
+                self.assertEqual(counts["coverage"], "lockfile_audits_required")
+                with self.assertRaises(trivy_scan.ReportError) as ctx:
+                    trivy_scan.evaluate_report(doc, IMAGE, LOCAL_IMAGE, "amd64")
+                self.assertEqual(
+                    ctx.exception.reason, "trivy_report_no_inventory_unexpected"
+                )
                 with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as log_root:
                     result = self.run_helper(tmp, log_root, payload=doc)
                     output = result.stdout + result.stderr
@@ -240,9 +301,60 @@ class TrivyReportTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 doc = report(results_mode=mode)
                 with self.assertRaises(trivy_scan.ReportError) as ctx:
-                    trivy_scan.evaluate_report(doc, IMAGE, LOCAL_IMAGE)
+                    trivy_scan.evaluate_report(
+                        doc, IMAGE, LOCAL_IMAGE, "amd64", scratch_inventory_verified=True
+                    )
                 self.assertEqual(ctx.exception.reason, "trivy_report_schema_invalid")
                 self.assertEqual(ctx.exception.detail, "Results")
+
+    def test_no_inventory_requires_expected_scratch_contract_and_arch(self):
+        doc = report(results_mode="absent")
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as log_root:
+            # Non-scratch image with empty inventory must fail closed.
+            result = self.run_helper(
+                tmp, log_root, payload=doc,
+                extra_env={"FAKE_DOCKER_INVENTORY_MODE": "non_scratch"},
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 1, output)
+            self.assertIn("reason=trivy_scratch_inventory_mismatch", output)
+            self.assertNotIn(MARKER, output)
+            self.assertEqual(list(Path(log_root).iterdir()), [])
+
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as log_root:
+            # Expected minimal scratch rootfs but ELF machine wrong for --arch amd64.
+            result = self.run_helper(
+                tmp, log_root, payload=doc,
+                extra_env={"FAKE_DOCKER_INVENTORY_MODE": "wrong_arch"},
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 1, output)
+            self.assertIn("reason=trivy_scratch_arch_mismatch", output)
+            self.assertNotIn(MARKER, output)
+            self.assertEqual(list(Path(log_root).iterdir()), [])
+
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as log_root:
+            # Inventory export failure fails closed.
+            result = self.run_helper(
+                tmp, log_root, payload=doc,
+                extra_env={"FAKE_DOCKER_INVENTORY_MODE": "unavailable"},
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 1, output)
+            self.assertIn("reason=trivy_scratch_inventory_unavailable", output)
+            self.assertEqual(list(Path(log_root).iterdir()), [])
+
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as log_root:
+            # Correct minimal scratch inventory passes and reports coverage caveat.
+            result = self.run_helper(tmp, log_root, payload=doc)
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn(
+                "inventory=none coverage=lockfile_audits_required assessment=not_measured",
+                output,
+            )
+            self.assertIn("phase=end status=PASS exit=0", output)
+            self.assertEqual(list(Path(log_root).iterdir()), [])
 
     def test_missing_or_mismatched_metadata_and_local_image_fail_closed(self):
         base = report()
@@ -262,15 +374,18 @@ class TrivyReportTests(unittest.TestCase):
              LOCAL_IMAGE, "trivy_report_schema_invalid", "Metadata.ImageConfig.rootfs"),
             ("local_arch_mismatch", report(),
              {**LOCAL_IMAGE, "Architecture": "arm64"},
-             "trivy_report_image_metadata_mismatch", "Architecture"),
+             "trivy_local_image_arch_mismatch", "local"),
+            ("report_wrong_arch", report(metadata={**make_metadata(), "ImageConfig": {
+                **make_metadata()["ImageConfig"], "architecture": "arm64"}}),
+             LOCAL_IMAGE, "trivy_report_arch_mismatch", "Metadata.ImageConfig"),
         ]
         for name, doc, local, reason, detail in cases:
             with self.subTest(name=name):
                 with self.assertRaises(trivy_scan.ReportError) as ctx:
-                    trivy_scan.evaluate_report(doc, IMAGE, local)
+                    trivy_scan.evaluate_report(doc, IMAGE, local, "amd64")
                 self.assertEqual((ctx.exception.reason, ctx.exception.detail), (reason, detail))
         with self.assertRaises(trivy_scan.ReportError) as ctx:
-            trivy_scan.evaluate_report(report(), IMAGE, None)
+            trivy_scan.evaluate_report(report(), IMAGE, None, "amd64")
         self.assertEqual(ctx.exception.reason, "trivy_local_image_metadata_invalid")
 
     def test_missing_empty_and_malformed_reports_fail_closed_and_cleanup(self):
@@ -354,26 +469,28 @@ class TrivyReportTests(unittest.TestCase):
 
     def test_non_scratch_report_with_results_is_validated_as_present_inventory(self):
         doc = report([{"Severity": "HIGH", "FixedVersion": ""}])
-        counts = trivy_scan.evaluate_report(doc, IMAGE, LOCAL_IMAGE)
+        counts = trivy_scan.evaluate_report(doc, IMAGE, LOCAL_IMAGE, "amd64")
         self.assertEqual(counts["results"], 1)
         self.assertEqual(counts["inventory"], "present")
+        self.assertEqual(counts["coverage"], "image_inventory")
+        self.assertEqual(counts["assessment"], "evaluated")
         self.assertEqual(counts["unfixed_high"], 1)
 
     def test_evaluate_report_rejects_wrong_target_schema_and_severity(self):
         with self.assertRaises(trivy_scan.ReportError) as ctx:
-            trivy_scan.evaluate_report(report(artifact="local/nexus:arm64"), IMAGE, LOCAL_IMAGE)
+            trivy_scan.evaluate_report(report(artifact="local/nexus:arm64"), IMAGE, LOCAL_IMAGE, "amd64")
         self.assertEqual(ctx.exception.reason, "trivy_report_target_mismatch")
 
         with self.assertRaises(trivy_scan.ReportError) as ctx:
-            trivy_scan.evaluate_report(report(artifact_type="filesystem"), IMAGE, LOCAL_IMAGE)
+            trivy_scan.evaluate_report(report(artifact_type="filesystem"), IMAGE, LOCAL_IMAGE, "amd64")
         self.assertEqual(ctx.exception.reason, "trivy_report_schema_invalid")
 
         with self.assertRaises(trivy_scan.ReportError) as ctx:
-            trivy_scan.evaluate_report(report([{"Severity": "SEVERE"}]), IMAGE, LOCAL_IMAGE)
+            trivy_scan.evaluate_report(report([{"Severity": "SEVERE"}]), IMAGE, LOCAL_IMAGE, "amd64")
         self.assertEqual(ctx.exception.reason, "trivy_report_schema_invalid")
 
         with self.assertRaises(trivy_scan.ReportError) as ctx:
-            trivy_scan.evaluate_report(report(schema=1), IMAGE, LOCAL_IMAGE)
+            trivy_scan.evaluate_report(report(schema=1), IMAGE, LOCAL_IMAGE, "amd64")
         self.assertEqual(ctx.exception.reason, "trivy_report_schema_invalid")
 
 

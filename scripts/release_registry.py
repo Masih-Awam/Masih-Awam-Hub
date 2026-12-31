@@ -111,15 +111,14 @@ def is_strict_not_found_output(output, ref):
         return False
     clean = ANSI_RE.sub("", output)
     lines = [line.strip() for line in clean.splitlines() if line.strip()]
+    if len(lines) != 1:
+        return False
+    line = re.sub(r"^(?:ERROR|error):\s*", "", lines[0])
     pattern = re.compile(
         r"^" + re.escape(ref) + r":\s*(?:" + "|".join(re.escape(term) for term in NOT_FOUND_TERMS) + r")\.?$",
         re.IGNORECASE,
     )
-    for line in lines:
-        line = re.sub(r"^(?:ERROR|error):\s*", "", line)
-        if pattern.fullmatch(line):
-            return True
-    return False
+    return bool(pattern.fullmatch(line))
 
 
 def lookup_ref(repo, reference, run_command):
@@ -379,6 +378,34 @@ def stage_image(repo, arch, local_image, staging_tag, pinned_sha, version, run_c
     return digest
 
 
+def pull_resume_image(
+    repo,
+    digest,
+    arch,
+    local_tag,
+    pinned_sha,
+    version,
+    run_command,
+):
+    validate_repo(repo)
+    validate_digest(digest)
+    validate_arch(arch)
+    validate_sha(pinned_sha)
+    validate_version(version)
+    if local_tag != f"local/nexus:{arch}":
+        raise OperationFailed("invalid_local_tag")
+    remote_ref = f"{repo}@{digest}"
+    rc, output = run_command(["docker", "pull", remote_ref])
+    if rc != 0:
+        raise OperationFailed(_registry_error(output, "resume_pull_failed"))
+    verify_local_image(remote_ref, arch, pinned_sha, version, run_command)
+    rc, output = run_command(["docker", "tag", remote_ref, local_tag])
+    if rc != 0:
+        raise OperationFailed("resume_tag_failed")
+    verify_local_image(local_tag, arch, pinned_sha, version, run_command)
+    return digest
+
+
 def promote_release(
     repo,
     version,
@@ -503,6 +530,14 @@ def build_parser():
     stage.add_argument("--version", required=True)
     stage.add_argument("--github-output", default="")
 
+    pull_resume = sub.add_parser("pull-resume")
+    pull_resume.add_argument("--repo", required=True)
+    pull_resume.add_argument("--digest", required=True)
+    pull_resume.add_argument("--arch", required=True)
+    pull_resume.add_argument("--local-tag", required=True)
+    pull_resume.add_argument("--pinned-sha", required=True)
+    pull_resume.add_argument("--version", required=True)
+
     publish = sub.add_parser("publish")
     publish.add_argument("--repo", required=True)
     publish.add_argument("--version", required=True)
@@ -563,6 +598,20 @@ def main(argv=None, *, run_command=None):
             write_github_outputs(args.github_output, [("digest", digest)])
             print(
                 f"status=PASS check=staged_verified_digest arch={args.arch} digest={digest}"
+            )
+            return 0
+        if args.command == "pull-resume":
+            digest = pull_resume_image(
+                args.repo,
+                args.digest,
+                args.arch,
+                args.local_tag,
+                args.pinned_sha,
+                args.version,
+                run_command,
+            )
+            print(
+                f"status=PASS check=resume_image_prepared arch={args.arch} digest={digest}"
             )
             return 0
         if args.command == "publish":

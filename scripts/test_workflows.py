@@ -63,6 +63,7 @@ class WorkflowTests(unittest.TestCase):
         for needle in (
             "python3 scripts/release_registry.py plan",
             "python3 scripts/release_registry.py stage",
+            "python3 scripts/release_registry.py pull-resume",
             "python3 scripts/release_registry.py publish",
             "python3 scripts/release_cleanup.py",
             "resume_amd64_digest: ${{ steps.plan.outputs.resume_amd64_digest }}",
@@ -80,6 +81,13 @@ class WorkflowTests(unittest.TestCase):
             "--resume-arm64-digest",
         ):
             self.assertIn(needle, release)
+        self.assertEqual(release.count("python3 scripts/release_registry.py pull-resume"), 2)
+        self.assertEqual(release.count("if: needs.preflight.outputs.resume == 'true'"), 2)
+        self.assertEqual(release.count("if: needs.preflight.outputs.resume != 'true'"), 4)
+        self.assertIn(
+            "needs.stage-amd64.result == 'success' && needs.stage-arm64.result == 'success'",
+            release,
+        )
         lines = release.splitlines()
         in_run_block = False
         run_indent = 0
