@@ -389,6 +389,10 @@ class GhcrBootstrapTests(unittest.TestCase):
             ("500 Internal Server Error", "registry_server_error", 500),
             ("context deadline exceeded " + marker, "transport_error", None),
             ("unsupported manifest media type " + marker, "unsupported_media_type", None),
+            ("Error response from daemon: No such image: local/nexus:amd64 " + marker,
+             "local_image_not_found", None),
+            ("An image does not exist locally with the tag: " + marker,
+             "local_image_not_found", None),
         ]
         for raw, category, status in cases:
             with self.subTest(category=category, status=status):

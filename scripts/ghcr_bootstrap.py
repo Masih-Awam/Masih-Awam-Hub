@@ -103,6 +103,12 @@ def classify_registry_error(output):
     def has(*needles):
         return any(needle in lower for needle in needles)
 
+    if has(
+        "an image does not exist locally with the tag",
+        "no such image",
+        "image does not exist locally",
+    ):
+        return RegistryDiagnostic("local_image_not_found", status)
     if (
         has(
             "denied",
