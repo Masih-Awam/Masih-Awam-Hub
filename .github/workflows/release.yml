@@ -8,6 +8,21 @@ on:
         required: true
         type: boolean
         default: false
+      resume_digest:
+        description: Optional exact verified multi-arch index digest from prior failed release evidence for partial-release recovery
+        required: false
+        type: string
+        default: ""
+      resume_amd64_digest:
+        description: Optional exact verified amd64 child digest from prior stage evidence for partial-release recovery
+        required: false
+        type: string
+        default: ""
+      resume_arm64_digest:
+        description: Optional exact verified arm64 child digest from prior stage evidence for partial-release recovery
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -199,6 +214,9 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           PINNED_SHA: ${{ steps.pinned.outputs.sha }}
           BOOTSTRAP_REQUIRED: ${{ steps.registry.outputs.bootstrap_required }}
+          RESUME_DIGEST: ${{ inputs.resume_digest }}
+          RESUME_AMD64_DIGEST: ${{ inputs.resume_amd64_digest }}
+          RESUME_ARM64_DIGEST: ${{ inputs.resume_arm64_digest }}
           NEXUS_STEP_PROFILE: structured
         run: |
           set -euo pipefail
@@ -208,6 +226,9 @@ jobs:
               --version "${VERSION}" \
               --pinned-sha "${PINNED_SHA}" \
               --bootstrap-required "${BOOTSTRAP_REQUIRED}" \
+              --resume-digest "${RESUME_DIGEST}" \
+              --resume-amd64-digest "${RESUME_AMD64_DIGEST}" \
+              --resume-arm64-digest "${RESUME_ARM64_DIGEST}" \
               --github-output "${GITHUB_OUTPUT}"
 
       - name: Purge preflight temporary metadata

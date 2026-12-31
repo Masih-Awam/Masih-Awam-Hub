@@ -135,6 +135,29 @@ class RunSanitizedTests(unittest.TestCase):
             )
             self.assertNotIn(MARKER, output)
 
+    def test_structured_accepts_release_evidence_digest_fields(self):
+        d1, d2 = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+        d3 = "sha256:" + "c" * 64
+        line = (
+            f"status=PASS check=version_manifest_published version=0.1.2 "
+            f"digest={d1} amd64_digest={d2} arm64_digest={d3}"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_step(
+                "publish-release", [sys.executable, "-c", f"print({line!r})"],
+                profile="structured", log_root=Path(tmp) / "logs",
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn(f"event=structured {line}", output)
+
+            bad = f"status=PASS check=version_manifest_published digest={d1} amd64_digest=not-a-digest"
+            result = self.run_step(
+                "publish-release", [sys.executable, "-c", f"print({bad!r})"],
+                profile="structured", log_root=Path(tmp) / "logs",
+            )
+            self.assertNotIn("not-a-digest", result.stdout + result.stderr)
+
     def test_audit_summaries_emit_aggregate_counts(self):
         npm = json.dumps(
             {"metadata": {"vulnerabilities": {"info": 0, "low": 0, "moderate": 0,

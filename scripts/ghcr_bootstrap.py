@@ -196,7 +196,7 @@ def classify_registry_error(output):
     if status is not None and 400 <= status <= 499:
         return RegistryDiagnostic("registry_http_error", status)
     if (
-        has("manifest unknown", "not found", "no such manifest", "repository not found")
+        has("manifest unknown", "no such manifest", "repository not found", "name unknown")
         or "MANIFEST_UNKNOWN" in oci_codes
     ):
         return RegistryDiagnostic("not_found", status)

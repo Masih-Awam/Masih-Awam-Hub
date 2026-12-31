@@ -120,19 +120,40 @@ def referenced_child_digests(manifest):
     if not isinstance(manifest, dict):
         raise OperationFailed("cleanup_protected_inspect_invalid")
     entries = manifest.get("manifests")
-    if entries is None:
-        return set()
-    if not isinstance(entries, list):
-        raise OperationFailed("cleanup_protected_inspect_invalid")
     children = set()
-    for entry in entries:
-        if not isinstance(entry, dict):
+    if entries is not None:
+        if not isinstance(entries, list):
             raise OperationFailed("cleanup_protected_inspect_invalid")
-        digest = entry.get("digest")
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise OperationFailed("cleanup_protected_inspect_invalid")
+            digest = entry.get("digest")
+            if not isinstance(digest, str) or not DIGEST_RE.fullmatch(digest):
+                raise OperationFailed("cleanup_protected_inspect_invalid")
+            children.add(digest)
+    subject = manifest.get("subject")
+    if subject is not None:
+        if not isinstance(subject, dict):
+            raise OperationFailed("cleanup_protected_inspect_invalid")
+        digest = subject.get("digest")
         if not isinstance(digest, str) or not DIGEST_RE.fullmatch(digest):
             raise OperationFailed("cleanup_protected_inspect_invalid")
         children.add(digest)
     return children
+
+
+def collect_referenced_manifests(repo, digest, run_command, protected, visited, depth=0):
+    if digest in visited:
+        return
+    if depth > 64:
+        raise OperationFailed("cleanup_manifest_depth_exceeded")
+    visited.add(digest)
+    protected.add(digest)
+    manifest = inspect_manifest(repo, digest, run_command)
+    for child in referenced_child_digests(manifest):
+        collect_referenced_manifests(
+            repo, child, run_command, protected, visited, depth + 1
+        )
 
 
 def cleanup_staging_tags(
@@ -186,10 +207,9 @@ def cleanup_staging_tags(
         return ["status=PASS check=cleanup_complete"]
 
     protected = set()
+    visited = set()
     for digest in retained:
-        protected.add(digest)
-        manifest = inspect_manifest(repo, digest, run_command)
-        protected.update(referenced_child_digests(manifest))
+        collect_referenced_manifests(repo, digest, run_command, protected, visited)
 
     lines = []
     for item_id, digest, _tags in candidates:

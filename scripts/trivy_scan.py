@@ -17,12 +17,14 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime
 from pathlib import Path
 
 ALLOWED_SEVERITIES = {"CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"}
 MAX_REPORT_BYTES = 64 * 1024 * 1024
 STEP_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 ARCH_RE = re.compile(r"^(amd64|arm64)$")
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 class ReportError(Exception):
@@ -36,7 +38,83 @@ def emit(line):
     print(line, flush=True)
 
 
-def evaluate_report(data, expected_image):
+def _require_digest(value, field):
+    if not isinstance(value, str) or not DIGEST_RE.fullmatch(value):
+        raise ReportError("trivy_report_schema_invalid", field)
+    return value
+
+
+def validate_report_metadata(data, expected_image, local_image):
+    """Verify target identity, report identity, and complete image metadata.
+
+    A missing/null/empty Results list is accepted only after this independent
+    local-image and complete report-metadata validation succeeds.
+    """
+    trivy = data.get("Trivy")
+    if not isinstance(trivy, dict) or not isinstance(trivy.get("Version"), str) or not trivy["Version"]:
+        raise ReportError("trivy_report_schema_invalid", "Trivy")
+    report_id = data.get("ReportID")
+    if not isinstance(report_id, str) or not report_id:
+        raise ReportError("trivy_report_schema_invalid", "ReportID")
+    created_at = data.get("CreatedAt")
+    if not isinstance(created_at, str) or not created_at:
+        raise ReportError("trivy_report_schema_invalid", "CreatedAt")
+    try:
+        datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+    except ValueError:
+        raise ReportError("trivy_report_schema_invalid", "CreatedAt") from None
+
+    metadata = data.get("Metadata")
+    if not isinstance(metadata, dict):
+        raise ReportError("trivy_report_schema_invalid", "Metadata")
+    if metadata.get("Reference") != expected_image:
+        raise ReportError("trivy_report_target_mismatch", "Metadata.Reference")
+    image_id = _require_digest(metadata.get("ImageID"), "Metadata.ImageID")
+    repo_tags = metadata.get("RepoTags")
+    if not isinstance(repo_tags, list) or any(not isinstance(tag, str) for tag in repo_tags):
+        raise ReportError("trivy_report_schema_invalid", "Metadata.RepoTags")
+    if "@" not in expected_image and expected_image not in repo_tags:
+        raise ReportError("trivy_report_target_mismatch", "Metadata.RepoTags")
+    diff_ids = metadata.get("DiffIDs")
+    if not isinstance(diff_ids, list) or any(
+        not isinstance(item, str) or not DIGEST_RE.fullmatch(item) for item in diff_ids
+    ):
+        raise ReportError("trivy_report_schema_invalid", "Metadata.DiffIDs")
+    layers = metadata.get("Layers")
+    if not isinstance(layers, list) or len(layers) != len(diff_ids):
+        raise ReportError("trivy_report_schema_invalid", "Metadata.Layers")
+    layer_diff_ids = []
+    for layer in layers:
+        if not isinstance(layer, dict):
+            raise ReportError("trivy_report_schema_invalid", "Metadata.Layers")
+        layer_diff_ids.append(_require_digest(layer.get("DiffID"), "Metadata.Layers.DiffID"))
+    if layer_diff_ids != diff_ids:
+        raise ReportError("trivy_report_schema_invalid", "Metadata.Layers.DiffID")
+    image_config = metadata.get("ImageConfig")
+    if not isinstance(image_config, dict):
+        raise ReportError("trivy_report_schema_invalid", "Metadata.ImageConfig")
+    os_name = image_config.get("os")
+    arch = image_config.get("architecture")
+    if not isinstance(os_name, str) or not os_name:
+        raise ReportError("trivy_report_schema_invalid", "Metadata.ImageConfig.os")
+    if not isinstance(arch, str) or not arch:
+        raise ReportError("trivy_report_schema_invalid", "Metadata.ImageConfig.architecture")
+    rootfs = image_config.get("rootfs")
+    if not isinstance(rootfs, dict) or rootfs.get("diff_ids") != diff_ids:
+        raise ReportError("trivy_report_schema_invalid", "Metadata.ImageConfig.rootfs")
+    if not isinstance(local_image, dict):
+        raise ReportError("trivy_local_image_metadata_invalid", "local")
+    if image_id != local_image.get("ImageID"):
+        raise ReportError("trivy_report_image_metadata_mismatch", "ImageID")
+    if os_name != local_image.get("Os"):
+        raise ReportError("trivy_report_image_metadata_mismatch", "Os")
+    if arch != local_image.get("Architecture"):
+        raise ReportError("trivy_report_image_metadata_mismatch", "Architecture")
+    if diff_ids != local_image.get("DiffIDs"):
+        raise ReportError("trivy_report_image_metadata_mismatch", "DiffIDs")
+
+
+def evaluate_report(data, expected_image, local_image):
     """Validate a Trivy JSON report and return policy counts."""
     if not isinstance(data, dict):
         raise ReportError("trivy_report_schema_invalid", "root")
@@ -52,11 +130,27 @@ def evaluate_report(data, expected_image):
         raise ReportError("trivy_report_target_mismatch", "ArtifactName")
     if data.get("ArtifactType") != "container_image":
         raise ReportError("trivy_report_schema_invalid", "ArtifactType")
+    validate_report_metadata(data, expected_image, local_image)
+
+    if "Results" not in data or data.get("Results") is None:
+        return {
+            "critical": 0,
+            "fixable_high": 0,
+            "unfixed_high": 0,
+            "results": 0,
+            "inventory": "none",
+        }
     results = data.get("Results")
     if not isinstance(results, list):
         raise ReportError("trivy_report_schema_invalid", "Results")
     if not results:
-        raise ReportError("trivy_report_results_empty", "Results")
+        return {
+            "critical": 0,
+            "fixable_high": 0,
+            "unfixed_high": 0,
+            "results": 0,
+            "inventory": "none",
+        }
 
     critical = fixable_high = unfixed_high = 0
     for result in results:
@@ -91,6 +185,7 @@ def evaluate_report(data, expected_image):
         "fixable_high": fixable_high,
         "unfixed_high": unfixed_high,
         "results": len(results),
+        "inventory": "present",
     }
 
 
@@ -127,6 +222,45 @@ def load_report(report_path):
         return json.loads(raw)
     except json.JSONDecodeError:
         raise ReportError("trivy_report_invalid_json", "report") from None
+
+
+def inspect_local_image(image):
+    """Read local Docker image identity/rootfs metadata for independent binding."""
+    if not image or any(ch in image for ch in "\r\n"):
+        raise ReportError("trivy_local_image_metadata_invalid", "image")
+    try:
+        result = subprocess.run(
+            ["docker", "image", "inspect", image],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise ReportError("trivy_local_image_inspect_failed", "docker") from None
+    if result.returncode != 0:
+        raise ReportError("trivy_local_image_inspect_failed", "docker")
+    try:
+        docs = json.loads(result.stdout)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        raise ReportError("trivy_local_image_metadata_invalid", "json") from None
+    if not isinstance(docs, list) or len(docs) != 1 or not isinstance(docs[0], dict):
+        raise ReportError("trivy_local_image_metadata_invalid", "shape")
+    doc = docs[0]
+    rootfs = doc.get("RootFS")
+    layers = rootfs.get("Layers") if isinstance(rootfs, dict) else None
+    if not isinstance(doc.get("Id"), str) or not isinstance(doc.get("Os"), str) or not isinstance(doc.get("Architecture"), str):
+        raise ReportError("trivy_local_image_metadata_invalid", "fields")
+    if not isinstance(layers, list) or any(
+        not isinstance(item, str) or not DIGEST_RE.fullmatch(item) for item in layers
+    ):
+        raise ReportError("trivy_local_image_metadata_invalid", "layers")
+    return {
+        "ImageID": doc["Id"],
+        "Os": doc["Os"],
+        "Architecture": doc["Architecture"],
+        "DiffIDs": layers,
+    }
 
 
 def main(argv=None):
@@ -257,7 +391,8 @@ def main(argv=None):
 
         try:
             data = load_report(report_path)
-            counts = evaluate_report(data, args.image)
+            local_image = inspect_local_image(args.image)
+            counts = evaluate_report(data, args.image, local_image)
         except ReportError as err:
             detail = f" field={err.detail}" if err.detail else ""
             emit(
@@ -269,7 +404,8 @@ def main(argv=None):
         emit(
             f"scan step={args.step} arch={args.arch} critical={counts['critical']} "
             f"fixable_high={counts['fixable_high']} "
-            f"unfixed_high={counts['unfixed_high']} results={counts['results']}"
+            f"unfixed_high={counts['unfixed_high']} results={counts['results']} "
+            f"inventory={counts['inventory']}"
         )
         if counts["critical"] > 0 or counts["fixable_high"] > 0:
             emit(

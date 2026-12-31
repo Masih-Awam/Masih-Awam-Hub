@@ -69,6 +69,15 @@ class WorkflowTests(unittest.TestCase):
             "resume_arm64_digest: ${{ steps.plan.outputs.resume_arm64_digest }}",
             "AMD64_DIGEST: ${{ needs.stage-amd64.outputs.digest }}",
             "ARM64_DIGEST: ${{ needs.stage-arm64.outputs.digest }}",
+            "resume_digest:",
+            "resume_amd64_digest:",
+            "resume_arm64_digest:",
+            "RESUME_DIGEST: ${{ inputs.resume_digest }}",
+            "RESUME_AMD64_DIGEST: ${{ inputs.resume_amd64_digest }}",
+            "RESUME_ARM64_DIGEST: ${{ inputs.resume_arm64_digest }}",
+            "--resume-digest",
+            "--resume-amd64-digest",
+            "--resume-arm64-digest",
         ):
             self.assertIn(needle, release)
         lines = release.splitlines()

@@ -29,6 +29,13 @@ ARCHES = ("amd64", "arm64")
 PUSH_DIGEST_RE = re.compile(r"(?m)\bdigest:\s*(sha256:[0-9a-f]{64})\b")
 REVISION_LABEL = "org.opencontainers.image.revision"
 VERSION_LABEL = "org.opencontainers.image.version"
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+NOT_FOUND_TERMS = (
+    "not found",
+    "manifest unknown",
+    "name unknown",
+    "repository not found",
+)
 
 
 class OperationFailed(Exception):
@@ -93,25 +100,30 @@ def _registry_error(output, fallback):
     return reason
 
 
-def _not_found_output(output):
-    diag = classify_registry_error(output)
-    if diag.category == "not_found" or diag.http_status == 404:
-        return True
-    lower = (output or "").lower()
-    return any(
-        token in lower
-        for token in (
-            "manifest unknown",
-            "not found",
-            "no such manifest",
-            "repository not found",
-            "name_unknown",
-        )
+def is_strict_not_found_output(output, ref):
+    """Return True only for an exact registry absence line naming this ref.
+
+    Generic substrings such as "not found", daemon/executable errors, auth
+    failures, wrong-reference errors, HTTP 404 text, or ambiguous scanner
+    errors are never treated as an absent tag.
+    """
+    if not isinstance(output, str) or not isinstance(ref, str) or not ref:
+        return False
+    clean = ANSI_RE.sub("", output)
+    lines = [line.strip() for line in clean.splitlines() if line.strip()]
+    pattern = re.compile(
+        r"^" + re.escape(ref) + r":\s*(?:" + "|".join(re.escape(term) for term in NOT_FOUND_TERMS) + r")\.?$",
+        re.IGNORECASE,
     )
+    for line in lines:
+        line = re.sub(r"^(?:ERROR|error):\s*", "", line)
+        if pattern.fullmatch(line):
+            return True
+    return False
 
 
 def lookup_ref(repo, reference, run_command):
-    """Return digest for repo:tag/repo@digest, or None only on confirmed absent."""
+    """Return digest for repo:tag/repo@digest, or None only on strict absence."""
     ref = f"{repo}:{reference}" if "@" not in reference else f"{repo}{reference}"
     rc, output = run_command(
         ["docker", "buildx", "imagetools", "inspect", "--format", "{{.Manifest.Digest}}", ref]
@@ -121,7 +133,7 @@ def lookup_ref(repo, reference, run_command):
         if not DIGEST_RE.fullmatch(digest):
             raise OperationFailed("registry_digest_invalid")
         return digest
-    if _not_found_output(output):
+    if rc != 0 and is_strict_not_found_output(output, ref):
         return None
     raise OperationFailed(_registry_error(output, "registry_inspect_failed"))
 
@@ -271,11 +283,29 @@ def verify_index(
     return children
 
 
-def plan_release(repo, version, pinned_sha, run_command, bootstrap_required=False):
+def plan_release(
+    repo,
+    version,
+    pinned_sha,
+    run_command,
+    bootstrap_required=False,
+    resume_evidence_digest="",
+    resume_evidence_amd64="",
+    resume_evidence_arm64="",
+):
     validate_repo(repo)
     validate_version(version)
     validate_sha(pinned_sha)
+    evidence_values = [
+        (resume_evidence_digest or "").strip(),
+        (resume_evidence_amd64 or "").strip(),
+        (resume_evidence_arm64 or "").strip(),
+    ]
+    evidence_any = any(evidence_values)
+    evidence_complete = all(evidence_values)
     if bootstrap_required:
+        if evidence_any:
+            raise OperationFailed("resume_evidence_without_immutable_tags")
         return {
             "resume": False,
             "digest": "",
@@ -289,8 +319,22 @@ def plan_release(repo, version, pinned_sha, run_command, bootstrap_required=Fals
     if v_digest is not None or s_digest is not None:
         if v_digest is None or s_digest is None or v_digest != s_digest:
             raise OperationFailed("inconsistent_partial_release_tags")
+        if evidence_any and not evidence_complete:
+            raise OperationFailed("resume_evidence_incomplete")
+        if not evidence_complete:
+            raise OperationFailed("resume_evidence_required")
+        for value in evidence_values:
+            validate_digest(value, "invalid_resume_evidence_digest")
+        if evidence_values[0] != v_digest:
+            raise OperationFailed("resume_evidence_digest_mismatch")
         children = verify_index(
-            repo, v_digest, None, None, pinned_sha, version, run_command
+            repo,
+            v_digest,
+            evidence_values[1],
+            evidence_values[2],
+            pinned_sha,
+            version,
+            run_command,
         )
         return {
             "resume": True,
@@ -298,6 +342,8 @@ def plan_release(repo, version, pinned_sha, run_command, bootstrap_required=Fals
             "amd64_digest": children["amd64"],
             "arm64_digest": children["arm64"],
         }
+    if evidence_any:
+        raise OperationFailed("resume_evidence_without_immutable_tags")
     amd64_stage = lookup_ref(repo, f"{sha_ref}-amd64", run_command)
     arm64_stage = lookup_ref(repo, f"{sha_ref}-arm64", run_command)
     if amd64_stage is not None or arm64_stage is not None:
@@ -443,6 +489,9 @@ def build_parser():
     plan.add_argument("--version", required=True)
     plan.add_argument("--pinned-sha", required=True)
     plan.add_argument("--bootstrap-required", default="false")
+    plan.add_argument("--resume-digest", default="")
+    plan.add_argument("--resume-amd64-digest", default="")
+    plan.add_argument("--resume-arm64-digest", default="")
     plan.add_argument("--github-output", default="")
 
     stage = sub.add_parser("stage")
@@ -482,6 +531,9 @@ def main(argv=None, *, run_command=None):
                 args.pinned_sha,
                 run_command,
                 bootstrap_required=bootstrap_required == "true",
+                resume_evidence_digest=args.resume_digest,
+                resume_evidence_amd64=args.resume_amd64_digest,
+                resume_evidence_arm64=args.resume_arm64_digest,
             )
             write_github_outputs(
                 args.github_output,
@@ -527,6 +579,12 @@ def main(argv=None, *, run_command=None):
                     args.resume_arm64_digest,
                     run_command,
                 )
+                print(
+                    "status=PASS check=resumed_version_verified "
+                    f"version={args.version} digest={index_digest} "
+                    f"amd64_digest={args.resume_amd64_digest} "
+                    f"arm64_digest={args.resume_arm64_digest}"
+                )
             else:
                 index_digest = promote_release(
                     args.repo,
@@ -536,11 +594,19 @@ def main(argv=None, *, run_command=None):
                     args.arm64_digest,
                     run_command,
                 )
+                print(
+                    "status=PASS check=version_manifest_published "
+                    f"version={args.version} digest={index_digest} "
+                    f"amd64_digest={args.amd64_digest} "
+                    f"arm64_digest={args.arm64_digest}"
+                )
             update_latest(args.repo, index_digest, run_command)
             write_github_outputs(args.github_output, [("digest", index_digest)])
             print(
                 "status=PASS check=version_and_latest_published "
-                f"version={args.version} digest={index_digest}"
+                f"version={args.version} digest={index_digest} "
+                f"amd64_digest={args.resume_amd64_digest if resume == 'true' else args.amd64_digest} "
+                f"arm64_digest={args.resume_arm64_digest if resume == 'true' else args.arm64_digest}"
             )
             return 0
     except OperationFailed as exc:

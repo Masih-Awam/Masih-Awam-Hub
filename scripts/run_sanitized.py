@@ -28,6 +28,8 @@ STRUCTURED_VALUE_PATTERNS = {
     "jobs": re.compile(r"^[0-9]{1,4}$"),
     "version": re.compile(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$"),
     "digest": re.compile(r"^sha256:[0-9a-f]{64}$"),
+    "amd64_digest": re.compile(r"^sha256:[0-9a-f]{64}$"),
+    "arm64_digest": re.compile(r"^sha256:[0-9a-f]{64}$"),
     "resume": re.compile(r"^(?:true|false)$"),
     "sha": re.compile(r"^[0-9a-f]{40}$"),
     "arch": re.compile(r"^(?:amd64|arm64)$"),

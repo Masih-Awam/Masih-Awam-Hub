@@ -51,6 +51,7 @@ class FakeRegistry:
         self.latest_wrong_digest = False
         self.raw_override = {}
         self.inspect_failure = None
+        self.absent_output = None
         self.create_sources = []
 
     def add_image(self, arch, sha=SHA, version=VERSION, *, label_sha=None, label_version=None, os_name="linux"):
@@ -125,6 +126,12 @@ class FakeRegistry:
             }
         return None
 
+    def _absent(self, ref):
+        text = self.absent_output(ref) if callable(self.absent_output) else self.absent_output
+        if text is None:
+            text = f"ERROR: {ref}: not found\n"
+        return 1, text
+
     def __call__(self, command):
         self.commands.append(list(command))
         if self.inspect_failure is not None and command[:2] == ["docker", "buildx"]:
@@ -147,12 +154,11 @@ class FakeRegistry:
             if raw:
                 doc = self._raw(ref)
                 if doc is None:
-                    return 1, "manifest unknown " + SECRET
+                    return self._absent(ref)
                 return 0, json.dumps(doc)
             digest = self._resolve(ref)
             if digest is None:
-                # Simulate a 404 error shape for absent tags.
-                return 1, "HTTP 404 Not Found " + SECRET
+                return self._absent(ref)
             if fmt == "{{.Manifest.Digest}}":
                 return 0, digest + "\n"
             if fmt == "{{json .Image}}":
@@ -259,10 +265,16 @@ class ReleaseRegistryTests(unittest.TestCase):
             code = rr.main(argv, run_command=registry)
         return code, out.getvalue()
 
-    def plan_args(self, output_file=None, bootstrap="false"):
+    def plan_args(
+        self, output_file=None, bootstrap="false",
+        resume_digest="", resume_amd64="", resume_arm64="",
+    ):
         args = [
             "plan", "--repo", REPO, "--version", VERSION, "--pinned-sha", SHA,
             "--bootstrap-required", bootstrap,
+            "--resume-digest", resume_digest,
+            "--resume-amd64-digest", resume_amd64,
+            "--resume-arm64-digest", resume_arm64,
         ]
         if output_file:
             args += ["--github-output", str(output_file)]
@@ -304,7 +316,7 @@ class ReleaseRegistryTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("inconsistent_partial_release_tags", output)
 
-    def test_plan_resume_both_matching_returns_verified_digest_and_children(self):
+    def test_plan_resume_requires_and_binds_previously_verified_evidence(self):
         registry = FakeRegistry()
         amd64 = registry.add_image("amd64")
         arm64 = registry.add_image("arm64")
@@ -312,19 +324,56 @@ class ReleaseRegistryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "out"
             code, out = self.run_main(self.plan_args(output), registry)
+            self.assertEqual(code, 1)
+            self.assertIn("resume_evidence_required", out)
+            for name, args, reason in (
+                ("incomplete", (digest, amd64, ""), "resume_evidence_incomplete"),
+                ("index_mismatch", (image_digest("arm64"), amd64, arm64), "resume_evidence_digest_mismatch"),
+                ("child_mismatch", (digest, amd64, image_digest("amd64", "b" * 40, VERSION)), "release_index_children_mismatch"),
+            ):
+                with self.subTest(name=name):
+                    code, out = self.run_main(
+                        self.plan_args(resume_digest=args[0], resume_amd64=args[1], resume_arm64=args[2]),
+                        registry,
+                    )
+                    self.assertEqual(code, 1)
+                    self.assertIn(reason, out)
+            code, out = self.run_main(
+                self.plan_args(
+                    output, resume_digest=digest,
+                    resume_amd64=amd64, resume_arm64=arm64,
+                ),
+                registry,
+            )
             self.assertEqual(code, 0, out)
             text = output.read_text()
-            self.assertIn(f"resume=true\n", text)
+            self.assertIn("resume=true\n", text)
             self.assertIn(f"resume_digest={digest}\n", text)
             self.assertIn(f"resume_amd64_digest={amd64}\n", text)
             self.assertIn(f"resume_arm64_digest={arm64}\n", text)
+
+    def test_plan_rejects_resume_evidence_without_immutable_tags(self):
+        registry = FakeRegistry()
+        code, output = self.run_main(
+            self.plan_args(
+                resume_digest=image_digest("amd64"),
+                resume_amd64=image_digest("amd64"),
+                resume_arm64=image_digest("arm64"),
+            ),
+            registry,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("resume_evidence_without_immutable_tags", output)
 
     def test_plan_resume_rejects_bad_labels_and_platforms(self):
         registry = FakeRegistry()
         amd64 = registry.add_image("amd64", label_version="9.9.9")
         arm64 = registry.add_image("arm64")
-        registry.add_index("v" + VERSION, f"sha-{SHA}", amd64, arm64)
-        code, output = self.run_main(self.plan_args(), registry)
+        digest = registry.add_index("v" + VERSION, f"sha-{SHA}", amd64, arm64)
+        code, output = self.run_main(
+            self.plan_args(resume_digest=digest, resume_amd64=amd64, resume_arm64=arm64),
+            registry,
+        )
         self.assertEqual(code, 1)
         self.assertIn("registry_labels_mismatch", output)
 
@@ -335,9 +384,43 @@ class ReleaseRegistryTests(unittest.TestCase):
         registry.raw_override[f"{REPO}@{digest}"] = json.dumps(
             {"manifests": [{"digest": amd64, "platform": {"os": "linux", "architecture": "amd64"}}]}
         )
-        code, output = self.run_main(self.plan_args(), registry)
+        code, output = self.run_main(
+            self.plan_args(resume_digest=digest, resume_amd64=amd64, resume_arm64=arm64),
+            registry,
+        )
         self.assertEqual(code, 1)
         self.assertIn("release_index_platform_count", output)
+
+    def test_plan_strict_not_found_only_accepts_exact_reference_absence(self):
+        exact_cases = [
+            lambda ref: f"ERROR: {ref}: not found\n",
+            lambda ref: f"ERROR: {ref}: manifest unknown\n",
+            lambda ref: f"{ref}: not found\n",
+        ]
+        for maker in exact_cases:
+            with self.subTest(output=maker("REF")):
+                registry = FakeRegistry()
+                registry.absent_output = maker
+                code, out = self.run_main(self.plan_args(), registry)
+                self.assertEqual(code, 0, out)
+                self.assertIn("resume=false", out)
+        strict_failures = [
+            "ERROR: docker: not found\n",
+            "HTTP 404 Not Found\n",
+            f"ERROR: {REPO}:other-tag: not found\n",
+            f"ERROR: {REPO}:v{VERSION}: unauthorized\n",
+            f"error: {REPO}:v{VERSION}: not found extra\n",
+            f"failed to resolve reference {REPO}:v{VERSION}: not found\n",
+        ]
+        for output in strict_failures:
+            with self.subTest(output=output):
+                registry = FakeRegistry()
+                registry.absent_output = output
+                code, out = self.run_main(self.plan_args(), registry)
+                self.assertEqual(code, 1, out)
+                self.assertIn("status=FAIL reason=registry_inspect_failed_", out)
+                self.assertNotIn(SECRET, out)
+                self.assertNotIn("resume=false", out)
 
     def test_stage_happy_path_validates_local_and_remote_labels_by_digest(self):
         registry = FakeRegistry()
@@ -533,6 +616,11 @@ class ReleaseRegistryTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertIn(reason, output)
                 expected_index = index_digest(amd64, arm64)
+                self.assertIn(
+                    f"status=PASS check=version_manifest_published version={VERSION} "
+                    f"digest={expected_index} amd64_digest={amd64} arm64_digest={arm64}",
+                    output,
+                )
                 self.assertEqual(registry.tags["v" + VERSION], expected_index)
                 self.assertEqual(registry.tags[f"sha-{SHA}"], expected_index)
                 if attr == "latest_failure":

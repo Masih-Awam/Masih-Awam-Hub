@@ -157,7 +157,13 @@ class ReleaseCleanupTests(unittest.TestCase):
                 version(3, orphan, [f"sha-{SHA}-arm64"]),
             ]]
         )
-        runner = FakeRunner({index_digest: index_manifest, shared_child: other_manifest})
+        runner = FakeRunner(
+            {
+                index_digest: index_manifest,
+                shared_child: other_manifest,
+                digest_for("other-child"): other_manifest,
+            }
+        )
         lines = call_cleanup(api, runner)
         self.assertIn("status=PASS check=cleanup_skipped_protected_shared_child", lines)
         self.assertEqual(len(api.deleted), 1)
@@ -187,6 +193,59 @@ class ReleaseCleanupTests(unittest.TestCase):
         self.assertIn("status=PASS check=cleanup_skipped_protected_shared_child", lines)
         self.assertEqual(len(api.deleted), 1)
         self.assertIn("/versions/22", api.deleted[0])
+
+    def test_cleanup_recursively_protects_nested_index_and_subject_references(self):
+        root_index = digest_for("root-index")
+        nested_index = digest_for("nested-index")
+        deep_child = digest_for("deep-child")
+        subject_child = digest_for("subject-child")
+        orphan = digest_for("orphan-nested")
+        manifests = {
+            root_index: {"manifests": [{"digest": nested_index}]},
+            nested_index: {"manifests": [{"digest": deep_child}]},
+            deep_child: {"config": {"digest": digest_for("cfg")}},
+            subject_child: {"config": {"digest": digest_for("cfg2")}},
+        }
+        api = FakeApi(
+            [[
+                version(30, root_index, ["v0.1.1"]),
+                version(31, subject_child, ["v0.1.0"]),
+                version(32, deep_child, [f"sha-{SHA}-amd64"]),
+                version(33, subject_child, [f"sha-{SHA}-arm64"]),
+                version(34, orphan, [f"sha-{SHA}-amd64"]),
+            ]]
+        )
+        # Retained version 31 is an OCI referrer whose subject points at deep_child.
+        manifests[subject_child] = {
+            "config": {"digest": digest_for("c3")},
+            "subject": {"digest": deep_child},
+        }
+        runner = FakeRunner(manifests)
+        lines = call_cleanup(api, runner)
+        self.assertEqual(
+            lines.count("status=PASS check=cleanup_skipped_protected_shared_child"), 2
+        )
+        self.assertEqual(len(api.deleted), 1)
+        self.assertIn("/versions/34", api.deleted[0])
+
+    def test_cleanup_recursive_inspect_failure_fails_closed_before_delete(self):
+        root_index = digest_for("root-index-fail")
+        nested = digest_for("nested-fail")
+        orphan = digest_for("orphan-fail")
+        api = FakeApi(
+            [[
+                version(40, root_index, ["v0.1.1"]),
+                version(41, orphan, [f"sha-{SHA}-amd64"]),
+            ]]
+        )
+        runner = FakeRunner(
+            {root_index: {"manifests": [{"digest": nested}]}},
+            fail_refs={f"{REPO}@{nested}"},
+        )
+        with self.assertRaises(rc.OperationFailed) as ctx:
+            call_cleanup(api, runner)
+        self.assertEqual(ctx.exception.reason, "cleanup_protected_inspect_failed")
+        self.assertEqual(api.deleted, [])
 
     def test_cleanup_fails_closed_before_any_delete_on_lookup_or_inspect_errors(self):
         child = digest_for("child")
