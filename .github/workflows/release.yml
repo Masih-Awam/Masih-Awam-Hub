@@ -8,6 +8,21 @@ on:
         required: true
         type: boolean
         default: false
+      resume_digest:
+        description: Optional exact verified multi-arch index digest from prior failed release evidence for partial-release recovery
+        required: false
+        type: string
+        default: ""
+      resume_amd64_digest:
+        description: Optional exact verified amd64 child digest from prior stage evidence for partial-release recovery
+        required: false
+        type: string
+        default: ""
+      resume_arm64_digest:
+        description: Optional exact verified arm64 child digest from prior stage evidence for partial-release recovery
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -40,7 +55,10 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
       pinned_sha: ${{ steps.pinned.outputs.sha }}
-      resume: ${{ steps.registry.outputs.resume }}
+      resume: ${{ steps.plan.outputs.resume }}
+      resume_digest: ${{ steps.plan.outputs.resume_digest }}
+      resume_amd64_digest: ${{ steps.plan.outputs.resume_amd64_digest }}
+      resume_arm64_digest: ${{ steps.plan.outputs.resume_arm64_digest }}
       bootstrap_required: ${{ steps.registry.outputs.bootstrap_required }}
     steps:
       - name: Enforce trusted ref, explicit approval, and environment secret
@@ -60,6 +78,10 @@ jobs:
           fi
           if [ -z "${NEXUS_SUBMODULE_SSH_KEY}" ]; then
             echo "status=FAIL reason=missing_NEXUS_SUBMODULE_SSH_KEY"
+            exit 1
+          fi
+          if [ "${RUNNER_DEBUG:-}" = "1" ] || [ "${ACTIONS_STEP_DEBUG:-}" = "true" ]; then
+            echo "status=FAIL reason=debug_logging_enabled"
             exit 1
           fi
           echo "status=PASS check=preflight_approval"
@@ -115,12 +137,15 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          umask 077
           META_DIR="${RUNNER_TEMP}/nexus-release-meta"
           mkdir -p "${META_DIR}"
           chmod 700 "${META_DIR}"
-          python3 - "${GITHUB_TOKEN}" "${META_DIR}" <<'PY'
-          import json, sys, urllib.request
-          token, out = sys.argv[1], sys.argv[2]
+          export META_DIR
+          python3 - <<'PY'
+          import json, os, urllib.request
+          token = os.environ["GITHUB_TOKEN"]
+          out = os.environ["META_DIR"]
           headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
           def get_all(endpoint):
               items = []
@@ -162,7 +187,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GHCR_TOKEN || github.token }}
 
-      - name: Inspect GHCR package, tags, and bootstrap requirement
+      - name: Inspect GHCR package and bootstrap requirement
         id: registry
         env:
           REGISTRY_TOKEN: ${{ secrets.GHCR_TOKEN || github.token }}
@@ -180,28 +205,31 @@ jobs:
               --state-file "${STATE_FILE}" \
               --version "${VERSION}" \
               --pinned-sha "${PINNED_SHA}"
-          RESUME="false"
-          BOOTSTRAP_REQUIRED="$(python3 -c 'import json,sys; print(str(json.load(open(sys.argv[1]))["bootstrap_required"]).lower())' "${STATE_FILE}")"
-          V_EXISTS="$(python3 -c 'import json,sys; print(str(json.load(open(sys.argv[1]))["version_tag_exists"]).lower())' "${STATE_FILE}")"
-          S_EXISTS="$(python3 -c 'import json,sys; print(str(json.load(open(sys.argv[1]))["sha_tag_exists"]).lower())' "${STATE_FILE}")"
-          if [ "${BOOTSTRAP_REQUIRED}" = "true" ]; then
-            RESUME="false"
-          elif [ "${V_EXISTS}" = "true" ] && [ "${S_EXISTS}" = "true" ]; then
-            REPO="ghcr.io/${REGISTRY_ORG}/${PACKAGE}"
-            V_DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${REPO}:v${VERSION}" 2>/dev/null || true)"
-            S_DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${REPO}:sha-${PINNED_SHA}" 2>/dev/null || true)"
-            if [ -z "${V_DIGEST}" ] || [ "${V_DIGEST}" != "${S_DIGEST}" ]; then
-              echo "status=FAIL reason=inconsistent_partial_release_tags"
-              exit 1
-            fi
-            RESUME="true"
-            echo "status=PASS check=recoverable_partial_release digest=${V_DIGEST}"
-          elif [ "${V_EXISTS}" = "true" ] || [ "${S_EXISTS}" = "true" ]; then
-            echo "status=FAIL reason=inconsistent_partial_release_tags"
-            exit 1
-          fi
-          echo "resume=${RESUME}" >> "${GITHUB_OUTPUT}"
+          BOOTSTRAP_REQUIRED="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); v=d.get("bootstrap_required"); assert isinstance(v, bool); print(str(v).lower())' "${STATE_FILE}")"
           echo "bootstrap_required=${BOOTSTRAP_REQUIRED}" >> "${GITHUB_OUTPUT}"
+
+      - name: Plan digest-bound release state
+        id: plan
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          PINNED_SHA: ${{ steps.pinned.outputs.sha }}
+          BOOTSTRAP_REQUIRED: ${{ steps.registry.outputs.bootstrap_required }}
+          RESUME_DIGEST: ${{ inputs.resume_digest }}
+          RESUME_AMD64_DIGEST: ${{ inputs.resume_amd64_digest }}
+          RESUME_ARM64_DIGEST: ${{ inputs.resume_arm64_digest }}
+          NEXUS_STEP_PROFILE: structured
+        run: |
+          set -euo pipefail
+          ./scripts/run-sanitized.sh release-plan -- \
+            python3 scripts/release_registry.py plan \
+              --repo "ghcr.io/${REGISTRY_ORG}/${PACKAGE}" \
+              --version "${VERSION}" \
+              --pinned-sha "${PINNED_SHA}" \
+              --bootstrap-required "${BOOTSTRAP_REQUIRED}" \
+              --resume-digest "${RESUME_DIGEST}" \
+              --resume-amd64-digest "${RESUME_AMD64_DIGEST}" \
+              --resume-arm64-digest "${RESUME_ARM64_DIGEST}" \
+              --github-output "${GITHUB_OUTPUT}"
 
       - name: Purge preflight temporary metadata
         if: always()
@@ -262,24 +290,18 @@ jobs:
         if: always()
         run: rm -rf /tmp/nexus-private-logs
 
-  stage-and-scan:
-    name: Build, Scan, Runtime-Verify & Stage (${{ matrix.arch }})
-    if: always() && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' && needs.preflight.outputs.resume != 'true' && (needs.bootstrap.result == 'success' || needs.bootstrap.result == 'skipped')
+  stage-amd64:
+    name: Build, Scan, Runtime-Verify & Stage (amd64)
+    if: always() && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' && (needs.bootstrap.result == 'success' || needs.bootstrap.result == 'skipped')
     needs: [preflight, bootstrap]
     environment: nexus-release
     permissions:
       contents: read
       packages: write
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
+    outputs:
+      digest: ${{ steps.stage.outputs.digest }}
     steps:
       - name: Checkout Hub metadata
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -297,43 +319,21 @@ jobs:
           persist-credentials: false
 
       - name: Detach submodule at exact gitlink SHA
+        env:
+          PREFLIGHT_PINNED_SHA: ${{ needs.preflight.outputs.pinned_sha }}
         run: |
           set -euo pipefail
           chmod +x scripts/run-sanitized.sh scripts/verify-runtime.sh
           PINNED_SHA="$(git ls-tree HEAD nexus | awk '{print $3}')"
-          if [ "${PINNED_SHA}" != "${{ needs.preflight.outputs.pinned_sha }}" ]; then
+          if ! echo "${PINNED_SHA}" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "status=FAIL reason=missing_or_invalid_submodule_gitlink"
+            exit 1
+          fi
+          if [ "${PINNED_SHA}" != "${PREFLIGHT_PINNED_SHA}" ]; then
             echo "status=FAIL reason=gitlink_changed_after_preflight"
             exit 1
           fi
           ./scripts/run-sanitized.sh nexus-checkout -- git -C nexus checkout --detach "${PINNED_SHA}"
-
-      - name: Build one native Nexus image (no cache/records/provenance)
-        env:
-          NEXUS_STEP_PROFILE: docker-build
-          NEXUS_STEP_ARCH: ${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          PINNED_SHA="${{ needs.preflight.outputs.pinned_sha }}"
-          VERSION="${{ needs.preflight.outputs.version }}"
-          ./scripts/run-sanitized.sh "release-build-${{ matrix.arch }}" -- \
-            docker buildx build --platform "linux/${{ matrix.arch }}" \
-            --build-arg SOURCE_REVISION="${PINNED_SHA}" \
-            --build-arg NEXUS_VERSION="${VERSION}" \
-            --provenance=false --sbom=false --load \
-            -t "local/nexus:${{ matrix.arch }}" nexus
-          IMAGE_BYTES="$(docker image inspect --format '{{.Size}}' "local/nexus:${{ matrix.arch }}")"
-          echo "metric arch=${{ matrix.arch }} image_bytes=${IMAGE_BYTES} version=${VERSION}"
-
-      - name: Trivy scan exact native image (fail on CRITICAL/fixable HIGH)
-        run: |
-          set -euo pipefail
-          python3 scripts/trivy_scan.py \
-            --step "release-trivy-${{ matrix.arch }}" \
-            --arch "${{ matrix.arch }}" \
-            --image "local/nexus:${{ matrix.arch }}"
-
-      - name: Native runtime, identity, migration and backup verification
-        run: ./scripts/verify-runtime.sh "${{ matrix.arch }}" nexus
 
       - name: Log in to private GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -342,18 +342,207 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GHCR_TOKEN || github.token }}
 
-      - name: Push verified per-arch image with immutable staging tag
+      - name: Build one native Nexus image (no cache/records/provenance)
+        if: needs.preflight.outputs.resume != 'true'
         env:
-          NEXUS_STEP_PROFILE: registry
+          NEXUS_STEP_PROFILE: docker-build
+          NEXUS_STEP_ARCH: amd64
+          ARCH: amd64
+          PINNED_SHA: ${{ needs.preflight.outputs.pinned_sha }}
+          VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           set -euo pipefail
-          PINNED_SHA="${{ needs.preflight.outputs.pinned_sha }}"
-          STAGE_IMG="ghcr.io/${REGISTRY_ORG}/${PACKAGE}:sha-${PINNED_SHA}-${{ matrix.arch }}"
-          docker tag "local/nexus:${{ matrix.arch }}" "${STAGE_IMG}"
-          ./scripts/run-sanitized.sh "release-stage-push-${{ matrix.arch }}" -- docker push "${STAGE_IMG}"
-          DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${STAGE_IMG}")"
-          echo "staged arch=${{ matrix.arch }} digest=${DIGEST}"
-          echo "status=PASS check=staged_verified_digest arch=${{ matrix.arch }}"
+          ./scripts/run-sanitized.sh "release-build-${ARCH}" -- \
+            docker buildx build --platform "linux/${ARCH}" \
+            --build-arg SOURCE_REVISION="${PINNED_SHA}" \
+            --build-arg NEXUS_VERSION="${VERSION}" \
+            --provenance=false --sbom=false --load \
+            -t "local/nexus:${ARCH}" nexus
+          IMAGE_BYTES="$(docker image inspect --format '{{.Size}}' "local/nexus:${ARCH}")"
+          echo "metric arch=${ARCH} image_bytes=${IMAGE_BYTES} version=${VERSION}"
+
+      - name: Pull and validate exact resumed digest image
+        if: needs.preflight.outputs.resume == 'true'
+        env:
+          NEXUS_STEP_PROFILE: structured
+          ARCH: amd64
+          PINNED_SHA: ${{ needs.preflight.outputs.pinned_sha }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          RESUME_ARCH_DIGEST: ${{ needs.preflight.outputs.resume_amd64_digest }}
+        run: |
+          set -euo pipefail
+          ./scripts/run-sanitized.sh "resume-pull-${ARCH}" -- \
+            python3 scripts/release_registry.py pull-resume \
+              --repo "ghcr.io/${REGISTRY_ORG}/${PACKAGE}" \
+              --digest "${RESUME_ARCH_DIGEST}" \
+              --arch "${ARCH}" \
+              --local-tag "local/nexus:${ARCH}" \
+              --pinned-sha "${PINNED_SHA}" \
+              --version "${VERSION}"
+
+      - name: Trivy scan exact native image (fail on CRITICAL/fixable HIGH)
+        env:
+          ARCH: amd64
+        run: |
+          set -euo pipefail
+          python3 scripts/trivy_scan.py \
+            --step "release-trivy-${ARCH}" \
+            --arch "${ARCH}" \
+            --image "local/nexus:${ARCH}"
+
+      - name: Native runtime, identity, migration and backup verification
+        env:
+          ARCH: amd64
+        run: ./scripts/verify-runtime.sh "${ARCH}" nexus
+
+      - name: Stage and verify exact native digest
+        if: needs.preflight.outputs.resume != 'true'
+        id: stage
+        env:
+          NEXUS_STEP_PROFILE: structured
+          ARCH: amd64
+          PINNED_SHA: ${{ needs.preflight.outputs.pinned_sha }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          ./scripts/run-sanitized.sh "release-stage-${ARCH}" -- \
+            python3 scripts/release_registry.py stage \
+              --repo "ghcr.io/${REGISTRY_ORG}/${PACKAGE}" \
+              --arch "${ARCH}" \
+              --local-image "local/nexus:${ARCH}" \
+              --staging-tag "sha-${PINNED_SHA}-${ARCH}" \
+              --pinned-sha "${PINNED_SHA}" \
+              --version "${VERSION}" \
+              --github-output "${GITHUB_OUTPUT}"
+
+      - name: Purge private logs
+        if: always()
+        run: rm -rf /tmp/nexus-private-logs
+
+  stage-arm64:
+    name: Build, Scan, Runtime-Verify & Stage (arm64)
+    if: always() && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' && (needs.bootstrap.result == 'success' || needs.bootstrap.result == 'skipped')
+    needs: [preflight, bootstrap]
+    environment: nexus-release
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    outputs:
+      digest: ${{ steps.stage.outputs.digest }}
+    steps:
+      - name: Checkout Hub metadata
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: false
+          persist-credentials: false
+
+      - name: Checkout pinned private Nexus submodule
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Masih-Awam/Masih-Awam-Nexus
+          path: nexus
+          fetch-depth: 0
+          ssh-key: ${{ secrets.NEXUS_SUBMODULE_SSH_KEY }}
+          persist-credentials: false
+
+      - name: Detach submodule at exact gitlink SHA
+        env:
+          PREFLIGHT_PINNED_SHA: ${{ needs.preflight.outputs.pinned_sha }}
+        run: |
+          set -euo pipefail
+          chmod +x scripts/run-sanitized.sh scripts/verify-runtime.sh
+          PINNED_SHA="$(git ls-tree HEAD nexus | awk '{print $3}')"
+          if ! echo "${PINNED_SHA}" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "status=FAIL reason=missing_or_invalid_submodule_gitlink"
+            exit 1
+          fi
+          if [ "${PINNED_SHA}" != "${PREFLIGHT_PINNED_SHA}" ]; then
+            echo "status=FAIL reason=gitlink_changed_after_preflight"
+            exit 1
+          fi
+          ./scripts/run-sanitized.sh nexus-checkout -- git -C nexus checkout --detach "${PINNED_SHA}"
+
+      - name: Log in to private GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GHCR_TOKEN || github.token }}
+
+      - name: Build one native Nexus image (no cache/records/provenance)
+        if: needs.preflight.outputs.resume != 'true'
+        env:
+          NEXUS_STEP_PROFILE: docker-build
+          NEXUS_STEP_ARCH: arm64
+          ARCH: arm64
+          PINNED_SHA: ${{ needs.preflight.outputs.pinned_sha }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          ./scripts/run-sanitized.sh "release-build-${ARCH}" -- \
+            docker buildx build --platform "linux/${ARCH}" \
+            --build-arg SOURCE_REVISION="${PINNED_SHA}" \
+            --build-arg NEXUS_VERSION="${VERSION}" \
+            --provenance=false --sbom=false --load \
+            -t "local/nexus:${ARCH}" nexus
+          IMAGE_BYTES="$(docker image inspect --format '{{.Size}}' "local/nexus:${ARCH}")"
+          echo "metric arch=${ARCH} image_bytes=${IMAGE_BYTES} version=${VERSION}"
+
+      - name: Pull and validate exact resumed digest image
+        if: needs.preflight.outputs.resume == 'true'
+        env:
+          NEXUS_STEP_PROFILE: structured
+          ARCH: arm64
+          PINNED_SHA: ${{ needs.preflight.outputs.pinned_sha }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          RESUME_ARCH_DIGEST: ${{ needs.preflight.outputs.resume_arm64_digest }}
+        run: |
+          set -euo pipefail
+          ./scripts/run-sanitized.sh "resume-pull-${ARCH}" -- \
+            python3 scripts/release_registry.py pull-resume \
+              --repo "ghcr.io/${REGISTRY_ORG}/${PACKAGE}" \
+              --digest "${RESUME_ARCH_DIGEST}" \
+              --arch "${ARCH}" \
+              --local-tag "local/nexus:${ARCH}" \
+              --pinned-sha "${PINNED_SHA}" \
+              --version "${VERSION}"
+
+      - name: Trivy scan exact native image (fail on CRITICAL/fixable HIGH)
+        env:
+          ARCH: arm64
+        run: |
+          set -euo pipefail
+          python3 scripts/trivy_scan.py \
+            --step "release-trivy-${ARCH}" \
+            --arch "${ARCH}" \
+            --image "local/nexus:${ARCH}"
+
+      - name: Native runtime, identity, migration and backup verification
+        env:
+          ARCH: arm64
+        run: ./scripts/verify-runtime.sh "${ARCH}" nexus
+
+      - name: Stage and verify exact native digest
+        if: needs.preflight.outputs.resume != 'true'
+        id: stage
+        env:
+          NEXUS_STEP_PROFILE: structured
+          ARCH: arm64
+          PINNED_SHA: ${{ needs.preflight.outputs.pinned_sha }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          ./scripts/run-sanitized.sh "release-stage-${ARCH}" -- \
+            python3 scripts/release_registry.py stage \
+              --repo "ghcr.io/${REGISTRY_ORG}/${PACKAGE}" \
+              --arch "${ARCH}" \
+              --local-image "local/nexus:${ARCH}" \
+              --staging-tag "sha-${PINNED_SHA}-${ARCH}" \
+              --pinned-sha "${PINNED_SHA}" \
+              --version "${VERSION}" \
+              --github-output "${GITHUB_OUTPUT}"
 
       - name: Purge private logs
         if: always()
@@ -361,8 +550,8 @@ jobs:
 
   publish:
     name: Publish Immutable Version, Update Latest & Record Release
-    if: always() && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' && (needs.bootstrap.result == 'success' || needs.bootstrap.result == 'skipped') && (needs.stage-and-scan.result == 'success' || needs.preflight.outputs.resume == 'true')
-    needs: [preflight, bootstrap, stage-and-scan]
+    if: always() && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' && (needs.bootstrap.result == 'success' || needs.bootstrap.result == 'skipped') && needs.stage-amd64.result == 'success' && needs.stage-arm64.result == 'success'
+    needs: [preflight, bootstrap, stage-amd64, stage-arm64]
     environment: nexus-release
     permissions:
       contents: write
@@ -383,58 +572,32 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GHCR_TOKEN || github.token }}
 
-      - name: Publish version manifest without rebuilding, then update latest to same digest
+      - name: Publish immutable manifest by digest and update latest by digest
         id: publish
         env:
-          NEXUS_STEP_PROFILE: registry
+          NEXUS_STEP_PROFILE: structured
           VERSION: ${{ needs.preflight.outputs.version }}
-          RESUME: ${{ needs.preflight.outputs.resume }}
           PINNED_SHA: ${{ needs.preflight.outputs.pinned_sha }}
+          RESUME: ${{ needs.preflight.outputs.resume }}
+          RESUME_DIGEST: ${{ needs.preflight.outputs.resume_digest }}
+          RESUME_AMD64_DIGEST: ${{ needs.preflight.outputs.resume_amd64_digest }}
+          RESUME_ARM64_DIGEST: ${{ needs.preflight.outputs.resume_arm64_digest }}
+          AMD64_DIGEST: ${{ needs.stage-amd64.outputs.digest }}
+          ARM64_DIGEST: ${{ needs.stage-arm64.outputs.digest }}
         run: |
           set -euo pipefail
-          REPO="ghcr.io/${REGISTRY_ORG}/${PACKAGE}"
-          if [ "${RESUME}" = "true" ]; then
-            M_DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${REPO}:v${VERSION}")"
-            SHA_DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${REPO}:sha-${PINNED_SHA}")"
-            if [ "${M_DIGEST}" != "${SHA_DIGEST}" ]; then
-              echo "status=FAIL reason=inconsistent_partial_release_tags"
-              exit 1
-            fi
-            echo "status=PASS check=resumed_verified_version digest=${M_DIGEST}"
-          else
-            A_DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${REPO}:sha-${PINNED_SHA}-amd64")"
-            R_DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${REPO}:sha-${PINNED_SHA}-arm64")"
-            ./scripts/run-sanitized.sh publish-version-manifest -- \
-              docker buildx imagetools create \
-                -t "${REPO}:v${VERSION}" \
-                -t "${REPO}:sha-${PINNED_SHA}" \
-                "${REPO}@${A_DIGEST}" "${REPO}@${R_DIGEST}"
-            M_DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${REPO}:v${VERSION}")"
-            SHA_DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${REPO}:sha-${PINNED_SHA}")"
-            if [ "${M_DIGEST}" != "${SHA_DIGEST}" ]; then
-              echo "status=FAIL reason=version_and_sha_tags_differ"
-              exit 1
-            fi
-            RAW="${RUNNER_TEMP}/nexus-version-manifest.json"
-            docker buildx imagetools inspect --raw "${REPO}:v${VERSION}" > "${RAW}"
-            python3 - "${RAW}" <<'PY'
-          import json, sys
-          doc = json.load(open(sys.argv[1]))
-          platforms = {(m.get("platform", {}).get("os"), m.get("platform", {}).get("architecture")) for m in doc.get("manifests", [])}
-          if ("linux", "amd64") not in platforms or ("linux", "arm64") not in platforms:
-              print("status=FAIL reason=multiarch_platforms_missing")
-              raise SystemExit(1)
-          print("status=PASS check=multiarch_manifest platforms=linux/amd64,linux/arm64")
-          PY
-          fi
-          ./scripts/run-sanitized.sh publish-latest-tag -- docker buildx imagetools create -t "${REPO}:latest" "${REPO}:v${VERSION}"
-          LATEST_DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${REPO}:latest")"
-          if [ "${LATEST_DIGEST}" != "${M_DIGEST}" ]; then
-            echo "status=FAIL reason=latest_digest_mismatch"
-            exit 1
-          fi
-          echo "digest=${M_DIGEST}" >> "${GITHUB_OUTPUT}"
-          echo "status=PASS check=version_and_latest_published version=${VERSION} digest=${M_DIGEST}"
+          ./scripts/run-sanitized.sh publish-release -- \
+            python3 scripts/release_registry.py publish \
+              --repo "ghcr.io/${REGISTRY_ORG}/${PACKAGE}" \
+              --version "${VERSION}" \
+              --pinned-sha "${PINNED_SHA}" \
+              --resume "${RESUME}" \
+              --resume-digest "${RESUME_DIGEST}" \
+              --resume-amd64-digest "${RESUME_AMD64_DIGEST}" \
+              --resume-arm64-digest "${RESUME_ARM64_DIGEST}" \
+              --amd64-digest "${AMD64_DIGEST}" \
+              --arm64-digest "${ARM64_DIGEST}" \
+              --github-output "${GITHUB_OUTPUT}"
 
       - name: Create public Hub release/tag with non-sensitive Nexus version metadata
         env:
@@ -445,6 +608,22 @@ jobs:
           PINNED_SHA: ${{ needs.preflight.outputs.pinned_sha }}
         run: |
           set -euo pipefail
+          if ! printf '%s' "${VERSION}" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+            echo "status=FAIL reason=invalid_release_version"
+            exit 1
+          fi
+          if [ "${TAG}" != "nexus-v${VERSION}" ]; then
+            echo "status=FAIL reason=invalid_release_tag"
+            exit 1
+          fi
+          if ! printf '%s' "${DIGEST}" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "status=FAIL reason=invalid_release_digest"
+            exit 1
+          fi
+          if ! printf '%s' "${PINNED_SHA}" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "status=FAIL reason=invalid_pinned_sha"
+            exit 1
+          fi
           NOTES="$(printf 'Nexus version: %s\nImage: ghcr.io/masih-awam/masih-awam-nexus@%s\nDigest: %s\nNexus commit: %s\nStatus: published' "${VERSION}" "${DIGEST}" "${DIGEST}" "${PINNED_SHA}")"
           gh release create "${TAG}" --repo Masih-Awam/Masih-Awam-Hub --target "${GITHUB_SHA}" \
             --title "Nexus SSO v${VERSION}" --notes "${NOTES}"
@@ -457,7 +636,7 @@ jobs:
   cleanup-on-failure:
     name: Cleanup Orphaned Per-Arch Staging Tags on Failure
     if: always() && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' && (needs.bootstrap.result == 'success' || needs.bootstrap.result == 'skipped') && needs.publish.result != 'success' && needs.preflight.outputs.resume != 'true'
-    needs: [preflight, bootstrap, stage-and-scan, publish]
+    needs: [preflight, bootstrap, stage-amd64, stage-arm64, publish]
     environment: nexus-release
     permissions:
       contents: read
@@ -471,59 +650,30 @@ jobs:
           submodules: false
           persist-credentials: false
 
-      - name: Remove orphaned per-arch staging tags only (never immutable version tags)
+      - name: Log in to private GHCR for safe cleanup inspection
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GHCR_TOKEN || github.token }}
+
+      - name: Delete only unprotected orphaned per-arch staging tags
         env:
+          NEXUS_STEP_PROFILE: structured
           REGISTRY_TOKEN: ${{ secrets.GHCR_TOKEN || github.token }}
           PINNED_SHA: ${{ needs.preflight.outputs.pinned_sha }}
           VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           set -euo pipefail
-          python3 - "${REGISTRY_TOKEN}" "${PINNED_SHA}" "${VERSION}" <<'PY'
-          import json, sys, urllib.error, urllib.request
-          token, sha, version = sys.argv[1], sys.argv[2], sys.argv[3]
-          package = "masih-awam-nexus"
-          tags_to_drop = {f"sha-{sha}-amd64", f"sha-{sha}-arm64"}
-          immutable_tags = {f"v{version}", f"sha-{sha}"}
-          all_items = []
-          page = 1
-          while True:
-              req = urllib.request.Request(
-                  f"https://api.github.com/orgs/Masih-Awam/packages/container/{package}/versions?per_page=100&page={page}",
-                  headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
-              )
-              try:
-                  with urllib.request.urlopen(req, timeout=20) as response:
-                      items = json.load(response)
-              except urllib.error.HTTPError as exc:
-                  print(f"status=FAIL reason=cleanup_lookup_failed http={exc.code}")
-                  raise SystemExit(1)
-              if not isinstance(items, list):
-                  print("status=FAIL reason=cleanup_lookup_invalid")
-                  raise SystemExit(1)
-              all_items.extend(items)
-              if len(items) < 100:
-                  break
-              page += 1
-          # Never delete staging manifests after an immutable version/sha index
-          # exists: GHCR may expose the referenced child manifests with only the
-          # per-arch tags. Deleting them could break the immutable multi-arch tag.
-          present_tags = {
-              tag
-              for item in all_items
-              for tag in item.get("metadata", {}).get("container", {}).get("tags", [])
-          }
-          if present_tags & immutable_tags:
-              print("status=PASS check=cleanup_skipped_immutable_tags_present")
-              raise SystemExit(0)
-          for item in all_items:
-              version_tags = set(item.get("metadata", {}).get("container", {}).get("tags", []))
-              if version_tags and version_tags.issubset(tags_to_drop):
-                  del_req = urllib.request.Request(
-                      f"https://api.github.com/orgs/Masih-Awam/packages/container/{package}/versions/{item['id']}",
-                      method="DELETE",
-                      headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
-                  )
-                  urllib.request.urlopen(del_req, timeout=20).close()
-                  print(f"status=PASS check=staging_tag_cleaned version_id={item['id']}")
-          print("status=PASS check=cleanup_complete")
-          PY
+          ./scripts/run-sanitized.sh cleanup-staging -- \
+            python3 scripts/release_cleanup.py \
+              --org "${REGISTRY_ORG}" \
+              --package "${PACKAGE}" \
+              --repo "ghcr.io/${REGISTRY_ORG}/${PACKAGE}" \
+              --pinned-sha "${PINNED_SHA}" \
+              --version "${VERSION}" \
+              --token-env REGISTRY_TOKEN
+
+      - name: Purge private logs
+        if: always()
+        run: rm -rf /tmp/nexus-private-logs

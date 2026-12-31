@@ -541,6 +541,19 @@ class GhcrBootstrapTests(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn("status=FAIL reason=bootstrap_race_retry_required", output)
 
+    def test_default_run_command_never_echoes_raw_output(self):
+        import subprocess
+        completed = subprocess.CompletedProcess(
+            args=["docker"], returncode=1, stdout="raw secret " + MARKER
+        )
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("subprocess.run", return_value=completed):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc, output = gb.default_run_command(["docker", "inspect", "x"])
+        self.assertEqual(rc, 1)
+        self.assertIn(MARKER, output)
+        self.assertNotIn(MARKER, out.getvalue() + err.getvalue())
+
     def test_missing_token_fails_safe(self):
         api = FakeApi([])
         with contextlib.redirect_stdout(io.StringIO()) as out, mock.patch.dict(

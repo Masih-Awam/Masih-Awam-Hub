@@ -135,6 +135,29 @@ class RunSanitizedTests(unittest.TestCase):
             )
             self.assertNotIn(MARKER, output)
 
+    def test_structured_accepts_release_evidence_digest_fields(self):
+        d1, d2 = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+        d3 = "sha256:" + "c" * 64
+        line = (
+            f"status=PASS check=version_manifest_published version=0.1.2 "
+            f"digest={d1} amd64_digest={d2} arm64_digest={d3}"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_step(
+                "publish-release", [sys.executable, "-c", f"print({line!r})"],
+                profile="structured", log_root=Path(tmp) / "logs",
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn(f"event=structured {line}", output)
+
+            bad = f"status=PASS check=version_manifest_published digest={d1} amd64_digest=not-a-digest"
+            result = self.run_step(
+                "publish-release", [sys.executable, "-c", f"print({bad!r})"],
+                profile="structured", log_root=Path(tmp) / "logs",
+            )
+            self.assertNotIn("not-a-digest", result.stdout + result.stderr)
+
     def test_audit_summaries_emit_aggregate_counts(self):
         npm = json.dumps(
             {"metadata": {"vulnerabilities": {"info": 0, "low": 0, "moderate": 0,
@@ -195,6 +218,97 @@ class RunSanitizedTests(unittest.TestCase):
             self.assertIn(
                 "event=lint_summary profile=web-lint errors=2 warnings=1", result.stdout
             )
+
+    def test_architecture_profile_emits_only_exact_safe_summary(self):
+        passing = (
+            "check-architecture self-test: PASS (positive + 3 negative suites verified)\n"
+            "check-architecture: PASS (0 cycles, 0 forbidden edges, "
+            "public entrypoints verified, all files <= 800 lines)\n"
+            f"{MARKER} /private/Nexus/src/lib.rs\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_step(
+                "architecture", [sys.executable, "-c", f"print({passing!r}, end='')"],
+                profile="architecture", log_root=Path(tmp) / "logs",
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn("event=architecture_self_test status=PASS", output)
+            self.assertIn("event=architecture_guard status=PASS", output)
+            self.assertIn(
+                "architecture_summary status=PASS self_test=pass guard=pass", output
+            )
+            self.assertNotIn(MARKER, output)
+            self.assertNotIn("/private/Nexus", output)
+
+        failing = (
+            "check-architecture self-test: PASS (positive + 3 negative suites verified)\n"
+            f"FAIL: Web feature cycle: secret /private/Nexus {MARKER}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_step(
+                "architecture",
+                [sys.executable, "-c", f"import sys; print({failing!r}, end=''); sys.exit(1)"],
+                profile="architecture", log_root=Path(tmp) / "logs",
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 1, output)
+            self.assertIn("reason=architecture_guard_failed", output)
+            self.assertIn("architecture_summary status=FAIL self_test=pass guard=fail", output)
+            self.assertNotIn(MARKER, output)
+            self.assertNotIn("/private/Nexus", output)
+
+        missing_marker = "check-architecture: PASS (0 cycles, 0 forbidden edges, public entrypoints verified, all files <= 800 lines)\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_step(
+                "architecture",
+                [sys.executable, "-c", f"print({missing_marker!r}, end='')"],
+                profile="architecture", log_root=Path(tmp) / "logs",
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 1, output)
+            self.assertIn("reason=architecture_guard_unparseable", output)
+
+    def test_structured_profile_rejects_untrusted_values_and_injected_tokens(self):
+        leaked = (
+            "status=PASS check=SECRETTOKEN\n"
+            "status=PASS reason=looksLikeSecret123\n"
+            "status=PASS version=../../private\n"
+            "status=PASS digest=sha256:deadbeef\n"
+            "status=PASS check=ok reason=ok\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_step(
+                "architecture", [sys.executable, "-c", f"print({leaked!r}, end='')"],
+                profile="structured", log_root=Path(tmp) / "logs",
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn(
+                "event=structured status=PASS check=ok reason=ok", output
+            )
+            for forbidden in ("SECRETTOKEN", "looksLikeSecret123", "../../private", "deadbeef"):
+                self.assertNotIn(forbidden, output)
+
+    def test_audit_counts_fail_closed_even_if_command_exits_zero(self):
+        npm = json.dumps(
+            {"metadata": {"vulnerabilities": {"info": 0, "low": 0, "moderate": 0,
+                                               "high": 1, "critical": 0, "total": 1}}}
+        )
+        cargo = json.dumps(
+            {"vulnerabilities": {"found": True, "count": 1, "list": []},
+             "warnings": {"unsound": [], "unmaintained": [], "yanked": [], "notice": []}}
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            log_root = Path(tmp) / "logs"
+            result = self.run_step("web-audit", [sys.executable, "-c", f"print({npm!r})"],
+                                   profile="web-audit", log_root=log_root)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn("reason=npm_audit_vulnerabilities_found", result.stdout)
+            result = self.run_step("rust-audit", [sys.executable, "-c", f"print({cargo!r})"],
+                                   profile="cargo-audit", log_root=log_root)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn("reason=cargo_audit_vulnerabilities_found", result.stdout)
 
     def test_canary_test_entrypoint(self):
         result = subprocess.run(

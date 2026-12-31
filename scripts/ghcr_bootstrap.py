@@ -196,7 +196,7 @@ def classify_registry_error(output):
     if status is not None and 400 <= status <= 499:
         return RegistryDiagnostic("registry_http_error", status)
     if (
-        has("manifest unknown", "not found", "no such manifest", "repository not found")
+        has("manifest unknown", "no such manifest", "repository not found", "name unknown")
         or "MANIFEST_UNKNOWN" in oci_codes
     ):
         return RegistryDiagnostic("not_found", status)
@@ -401,8 +401,8 @@ def default_run_command(command):
     result = subprocess.run(
         command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
     )
-    if result.stdout:
-        print(result.stdout, file=sys.stderr, flush=True)
+    # Raw registry/Docker output is returned only for fixed-token classification;
+    # it is never written to stdout/stderr or public workflow logs.
     return result.returncode, result.stdout
 
 

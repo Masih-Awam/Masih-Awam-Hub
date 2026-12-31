@@ -20,22 +20,29 @@ STEP_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 ARCH_RE = re.compile(r"^(amd64|arm64)$")
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 SAFE_CODE_RE = re.compile(r"^(?:clippy::[a-z0-9_]{1,64}|[A-Z][0-9]{4})$")
-STRUCTURED_TOKEN_RE = re.compile(r"^[a-z_]{1,32}=[A-Za-z0-9._:-]{1,128}$")
-ALLOWED_STRUCTURED_KEYS = {
-    "status",
-    "check",
-    "reason",
-    "run_id",
-    "jobs",
-    "version",
-    "digest",
-    "resume",
-    "sha",
-    "arch",
-    "step",
-    "metric",
-    "pinned_nexus_sha",
+STRUCTURED_VALUE_PATTERNS = {
+    "status": re.compile(r"^(?:PASS|FAIL)$"),
+    "check": re.compile(r"^[a-z0-9_]{1,64}$"),
+    "reason": re.compile(r"^[a-z0-9_]{1,64}$"),
+    "run_id": re.compile(r"^[0-9]{1,12}$"),
+    "jobs": re.compile(r"^[0-9]{1,4}$"),
+    "version": re.compile(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$"),
+    "digest": re.compile(r"^sha256:[0-9a-f]{64}$"),
+    "amd64_digest": re.compile(r"^sha256:[0-9a-f]{64}$"),
+    "arm64_digest": re.compile(r"^sha256:[0-9a-f]{64}$"),
+    "resume": re.compile(r"^(?:true|false)$"),
+    "sha": re.compile(r"^[0-9a-f]{40}$"),
+    "arch": re.compile(r"^(?:amd64|arm64)$"),
+    "pinned_nexus_sha": re.compile(r"^[0-9a-f]{40}$"),
 }
+ALLOWED_STRUCTURED_KEYS = set(STRUCTURED_VALUE_PATTERNS)
+ARCHITECTURE_SELF_TEST_LINE = (
+    "check-architecture self-test: PASS (positive + 3 negative suites verified)"
+)
+ARCHITECTURE_GUARD_LINE = (
+    "check-architecture: PASS (0 cycles, 0 forbidden edges, "
+    "public entrypoints verified, all files <= 800 lines)"
+)
 PROFILES = {
     "generic",
     "structured",
@@ -53,6 +60,7 @@ PROFILES = {
     "docker-build",
     "registry",
     "runtime",
+    "architecture",
 }
 BASE_FAILURE = {
     "rust-fmt": "formatting_diff_detected",
@@ -69,6 +77,7 @@ BASE_FAILURE = {
     "docker-build": "docker_build_failed",
     "registry": "registry_operation_failed",
     "runtime": "runtime_check_failed",
+    "architecture": "architecture_guard_failed",
     "structured": "structured_command_failed",
     "generic": "command_failed",
 }
@@ -115,6 +124,9 @@ class Sanitizer:
         self.lint_errors = None
         self.lint_warnings = None
         self.docker_phases = 0
+        self.architecture_self_test = False
+        self.architecture_guard = False
+        self.architecture_events = set()
 
     def event(self, body):
         return f"step={self.step} event={body}"
@@ -145,14 +157,30 @@ class Sanitizer:
             tokens = clean.split()
             if not 1 <= len(tokens) <= 8:
                 return []
-            if not all(STRUCTURED_TOKEN_RE.fullmatch(token) for token in tokens):
-                return []
-            keys = [token.split("=", 1)[0] for token in tokens]
-            if keys[0] != "status" or any(key not in ALLOWED_STRUCTURED_KEYS for key in keys):
-                return []
-            if tokens[0] not in ("status=PASS", "status=FAIL"):
+            keys = []
+            for token in tokens:
+                key, sep, value = token.partition("=")
+                pattern = STRUCTURED_VALUE_PATTERNS.get(key)
+                if not sep or pattern is None or not pattern.fullmatch(value):
+                    return []
+                keys.append(key)
+            if keys[0] != "status":
                 return []
             return [self.event(f"structured {clean}")]
+        if profile == "architecture":
+            if clean == ARCHITECTURE_SELF_TEST_LINE:
+                self.architecture_self_test = True
+                if "self_test" not in self.architecture_events:
+                    self.architecture_events.add("self_test")
+                    return [self.event("architecture_self_test status=PASS")]
+                return []
+            if clean == ARCHITECTURE_GUARD_LINE:
+                self.architecture_guard = True
+                if "guard" not in self.architecture_events:
+                    self.architecture_events.add("guard")
+                    return [self.event("architecture_guard status=PASS")]
+                return []
+            return []
         if profile in ("clippy", "rust-build"):
             if not clean.startswith("{"):
                 return []
@@ -315,7 +343,8 @@ class Sanitizer:
                             + " ".join(f"{key}={value}" for key, value in counts.items())
                         )
                     )
-                    if rc != 0 and counts["total"] > 0:
+                    if counts["total"] > 0:
+                        force_fail = True
                         reason = "npm_audit_vulnerabilities_found"
                 else:
                     data = None
@@ -349,9 +378,11 @@ class Sanitizer:
                         f"warnings={warning_count}"
                     )
                 )
-                if rc != 0 and vuln_count > 0:
+                if vuln_count > 0:
+                    force_fail = True
                     reason = "cargo_audit_vulnerabilities_found"
-                elif rc != 0 and warning_count > 0:
+                elif warning_count > 0:
+                    force_fail = True
                     reason = "cargo_audit_warnings"
             else:
                 lines.append(self.event("audit_summary profile=cargo-audit parse=failed"))
@@ -364,6 +395,31 @@ class Sanitizer:
                     f"docker_summary arch={self.arch} phases={self.docker_phases}"
                 )
             )
+        elif profile == "architecture":
+            self_test = "pass" if self.architecture_self_test else "fail"
+            guard = "pass" if self.architecture_guard else "fail"
+            if self.architecture_self_test and self.architecture_guard:
+                lines.append(
+                    self.event(
+                        "architecture_summary status=PASS self_test=pass guard=pass "
+                        "cycles=0 forbidden_edges=0 max_lines=pass public_entrypoints=pass"
+                    )
+                )
+            else:
+                lines.append(
+                    self.event(
+                        f"architecture_summary status=FAIL self_test={self_test} guard={guard}"
+                    )
+                )
+            if rc != 0:
+                reason = (
+                    "architecture_guard_failed"
+                    if self.architecture_self_test
+                    else "architecture_self_test_failed"
+                )
+            elif not (self.architecture_self_test and self.architecture_guard):
+                force_fail = True
+                reason = "architecture_guard_unparseable"
         return lines, reason, force_fail
 
 
@@ -599,6 +655,49 @@ def canary_checks():
             or "private_name_should_not_publish" in out
         ):
             emit("step=canary-test status=FAIL reason=fixture_test_summary_case_failed")
+            return 1
+
+        arch_pass = (
+            "check-architecture self-test: PASS (positive + 3 negative suites verified)\n"
+            "check-architecture: PASS (0 cycles, 0 forbidden edges, "
+            "public entrypoints verified, all files <= 800 lines)\n"
+            f"NEXUS_LEAK_CANARY_ARCH /private/Nexus/src/lib.rs\n"
+        )
+        result = _canary_run(
+            [python, "-c", f"print({arch_pass!r}, end='')"],
+            profile="architecture",
+            log_root=log_root,
+        )
+        out = result.stdout + result.stderr
+        cases += 1
+        if (
+            result.returncode != 0
+            or "architecture_summary status=PASS self_test=pass guard=pass" not in out
+            or "NEXUS_LEAK_CANARY_ARCH" in out
+            or "/private/Nexus" in out
+        ):
+            emit("step=canary-test status=FAIL reason=fixture_architecture_pass_case_failed")
+            return 1
+
+        arch_fail = (
+            "check-architecture self-test: PASS (positive + 3 negative suites verified)\n"
+            "FAIL: Web feature cycle: NEXUS_LEAK_CANARY_ARCH /private/Nexus\n"
+        )
+        result = _canary_run(
+            [python, "-c", f"import sys; print({arch_fail!r}, end=''); sys.exit(1)"],
+            profile="architecture",
+            log_root=log_root,
+        )
+        out = result.stdout + result.stderr
+        cases += 1
+        if (
+            result.returncode != 1
+            or "architecture_summary status=FAIL self_test=pass guard=fail" not in out
+            or "reason=architecture_guard_failed" not in out
+            or "NEXUS_LEAK_CANARY_ARCH" in out
+            or "/private/Nexus" in out
+        ):
+            emit("step=canary-test status=FAIL reason=fixture_architecture_fail_case_failed")
             return 1
     emit(f"step=canary-test status=PASS marker_leaked=false cases={cases}")
     return 0
