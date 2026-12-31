@@ -87,6 +87,7 @@ RELEASE_ONLY_PATHS = frozenset(
         "scripts/test_release_version.py",
         "scripts/release_registry.py",
         "scripts/test_release_registry.py",
+        "scripts/test_release_registry_integration.py",
         "scripts/release_cleanup.py",
         "scripts/test_release_cleanup.py",
         "README.md",

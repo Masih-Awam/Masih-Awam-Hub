@@ -441,10 +441,19 @@ class ReleaseCiEvidenceTests(unittest.TestCase):
             result = self.verify(repo, candidate, api)
             self.assertTrue(result.ok, result.reason)
             self.assertEqual(result.changed_paths, ["scripts/release_registry.py"])
-            repo.write("scripts/trivy_scan.py", "# shared scanner change\n")
-            candidate2 = repo.commit("shared scanner change", {"nexus": NEXUS_A})
+            repo.write("scripts/test_release_registry_integration.py", "# integration fixture\n")
+            candidate2 = repo.commit("integration fixture change", {"nexus": NEXUS_A})
             api = FakeApi([run_fixture(61, base)], {"61": jobs_fixture()})
             result = self.verify(repo, candidate2, api)
+            self.assertTrue(result.ok, result.reason)
+            self.assertEqual(
+                result.changed_paths,
+                ["scripts/release_registry.py", "scripts/test_release_registry_integration.py"],
+            )
+            repo.write("scripts/trivy_scan.py", "# shared scanner change\n")
+            candidate3 = repo.commit("shared scanner change", {"nexus": NEXUS_A})
+            api = FakeApi([run_fixture(62, base)], {"62": jobs_fixture()})
+            result = self.verify(repo, candidate3, api)
             self.assertFalse(result.ok)
             self.assertEqual(result.reason, "ci_input_changed")
 

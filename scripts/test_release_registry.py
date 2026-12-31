@@ -52,6 +52,8 @@ class FakeRegistry:
         self.raw_override = {}
         self.inspect_failure = None
         self.absent_output = None
+        self.tag_failure = False
+        self.tag_identity_override = None
         self.create_sources = []
 
     def add_image(self, arch, sha=SHA, version=VERSION, *, label_sha=None, label_version=None, os_name="linux"):
@@ -75,14 +77,17 @@ class FakeRegistry:
             self.tags[sha_tag] = digest
         return digest
 
-    def add_local_image(self, name, arch, sha=SHA, version=VERSION, *, label_sha=None, label_version=None):
+    def add_local_image(self, name, arch, sha=SHA, version=VERSION, *, label_sha=None, label_version=None, image_id=None):
+        sha_label = label_sha if label_sha is not None else sha
+        ver_label = label_version if label_version is not None else version
         self.local_images[name] = {
+            "Id": image_id or digest_for(f"local:{name}:{arch}:{sha_label}:{ver_label}"),
             "Os": "linux",
             "Architecture": arch,
             "Config": {
                 "Labels": {
-                    rr.REVISION_LABEL: label_sha if label_sha is not None else sha,
-                    rr.VERSION_LABEL: label_version if label_version is not None else version,
+                    rr.REVISION_LABEL: sha_label,
+                    rr.VERSION_LABEL: ver_label,
                 }
             },
         }
@@ -143,6 +148,7 @@ class FakeRegistry:
             if image is None:
                 return 1, "manifest unknown " + SECRET
             self.local_images[ref] = {
+                "Id": digest_for("pulled:" + digest),
                 "Os": "linux",
                 "Architecture": image["arch"],
                 "Config": {"Labels": dict(image["labels"])},
@@ -150,14 +156,27 @@ class FakeRegistry:
             return 0, ""
         if command[:2] == ["docker", "tag"]:
             source, target = command[2], command[3]
+            if self.tag_failure:
+                return 1, "Error response from daemon: No such image: " + source + " " + SECRET
             if source not in self.local_images:
                 return 1, "no such image " + SECRET
-            self.local_images[target] = self.local_images[source]
+            doc = json.loads(json.dumps(self.local_images[source]))
+            if self.tag_identity_override is not None:
+                doc["Id"] = self.tag_identity_override
+            self.local_images[target] = doc
             return 0, ""
         if command[:3] == ["docker", "image", "inspect"]:
-            name = command[3]
+            rest = command[3:]
+            fmt = None
+            if rest[:1] == ["--format"] and len(rest) >= 3:
+                fmt = rest[1]
+                name = rest[2]
+            else:
+                name = rest[0] if rest else ""
             if name not in self.local_images:
                 return 1, "no such image " + SECRET
+            if fmt == "{{.Id}}":
+                return 0, self.local_images[name]["Id"] + "\n"
             return 0, json.dumps([self.local_images[name]])
         if command[:4] == ["docker", "buildx", "imagetools", "inspect"]:
             fmt = None
@@ -206,8 +225,10 @@ class FakeRegistry:
             tag = ref.split(":", 1)[1]
             if tag in self.tags:
                 return 1, "denied: overwrite " + SECRET
-            local_name = "local/nexus:" + ("amd64" if tag.endswith("-amd64") else "arm64")
-            local = self.local_images[local_name]
+            local = self.local_images.get(ref)
+            if local is None:
+                self.push_rc = 1
+                return 1, "An image does not exist locally with the tag: " + ref + " " + SECRET
             arch = local["Architecture"]
             digest = image_digest(arch)
             self.images[digest] = {
@@ -477,6 +498,62 @@ class ReleaseRegistryTests(unittest.TestCase):
             self.assertEqual(registry.tags[f"sha-{SHA}-amd64"], digest)
             push_cmds = [c for c in registry.commands if c[:2] == ["docker", "push"]]
             self.assertEqual(len(push_cmds), 1)
+
+    def test_stage_tags_and_verifies_identity_before_push_in_exact_sequence(self):
+        registry = FakeRegistry()
+        registry.add_local_image("local/nexus:amd64", "amd64")
+        code, output = self.run_main(
+            [
+                "stage", "--repo", REPO, "--arch", "amd64",
+                "--local-image", "local/nexus:amd64",
+                "--staging-tag", f"sha-{SHA}-amd64",
+                "--pinned-sha", SHA, "--version", VERSION,
+            ],
+            registry,
+        )
+        self.assertEqual(code, 0, output)
+        ref = f"{REPO}:sha-{SHA}-amd64"
+        tag_index = registry.commands.index(["docker", "tag", "local/nexus:amd64", ref])
+        inspect_index = registry.commands.index(
+            ["docker", "image", "inspect", "--format", "{{.Id}}", ref]
+        )
+        push_index = registry.commands.index(["docker", "push", ref])
+        self.assertLess(tag_index, inspect_index)
+        self.assertLess(inspect_index, push_index)
+
+    def test_stage_tag_failure_and_identity_mismatch_prevent_push(self):
+        registry = FakeRegistry()
+        registry.add_local_image("local/nexus:amd64", "amd64")
+        registry.tag_failure = True
+        code, output = self.run_main(
+            [
+                "stage", "--repo", REPO, "--arch", "amd64",
+                "--local-image", "local/nexus:amd64",
+                "--staging-tag", f"sha-{SHA}-amd64",
+                "--pinned-sha", SHA, "--version", VERSION,
+            ],
+            registry,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("staging_tag_failed_local_image_not_found", output)
+        self.assertNotIn(SECRET, output)
+        self.assertFalse(any(c[:2] == ["docker", "push"] for c in registry.commands))
+
+        registry = FakeRegistry()
+        registry.add_local_image("local/nexus:amd64", "amd64")
+        registry.tag_identity_override = "sha256:" + "f" * 64
+        code, output = self.run_main(
+            [
+                "stage", "--repo", REPO, "--arch", "amd64",
+                "--local-image", "local/nexus:amd64",
+                "--staging-tag", f"sha-{SHA}-amd64",
+                "--pinned-sha", SHA, "--version", VERSION,
+            ],
+            registry,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("staging_tag_identity_mismatch", output)
+        self.assertFalse(any(c[:2] == ["docker", "push"] for c in registry.commands))
 
     def test_stage_rejects_existing_tag_bad_local_metadata_and_push_leaks(self):
         registry = FakeRegistry()
@@ -763,6 +840,7 @@ class ReleaseRegistryTests(unittest.TestCase):
                 rr.write_github_outputs(path, [("ok", "bad\nvalue")])
         for args in (
             ["plan", "--repo", "https://evil", "--version", VERSION, "--pinned-sha", SHA],
+            ["plan", "--repo", "localhost:5000/local/nexus", "--version", VERSION, "--pinned-sha", SHA],
             ["plan", "--repo", REPO, "--version", "../x", "--pinned-sha", SHA],
             ["plan", "--repo", REPO, "--version", VERSION, "--pinned-sha", "abc"],
         ):

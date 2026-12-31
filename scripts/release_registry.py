@@ -62,12 +62,22 @@ def validate_digest(value, reason="invalid_digest"):
     return value
 
 
+LOCAL_REGISTRY_RE = re.compile(
+    r"^(?:localhost|127\.0\.0\.1)(?::[0-9]{1,5})?/[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$"
+)
+
+
 def validate_repo(value):
-    if not isinstance(value, str) or not re.fullmatch(
-        r"ghcr\.io/[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*", value
-    ):
+    if not isinstance(value, str):
         raise OperationFailed("invalid_repository")
-    return value
+    if re.fullmatch(r"ghcr\.io/[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*", value):
+        return value
+    if (
+        os.environ.get("NEXUS_RELEASE_LOCAL_REGISTRY_TEST") == "1"
+        and LOCAL_REGISTRY_RE.fullmatch(value)
+    ):
+        return value
+    raise OperationFailed("invalid_repository")
 
 
 def validate_arch(value):
@@ -215,6 +225,7 @@ def verify_local_image(image, expected_arch, pinned_sha, version, run_command):
     if not isinstance(docs, list) or len(docs) != 1 or not isinstance(docs[0], dict):
         raise OperationFailed("local_image_metadata_invalid")
     doc = docs[0]
+    validate_digest(doc.get("Id"), "local_image_id_invalid")
     if doc.get("Os") != "linux" or doc.get("Architecture") != expected_arch:
         raise OperationFailed("local_image_arch_mismatch")
     config = doc.get("Config")
@@ -363,10 +374,22 @@ def stage_image(repo, arch, local_image, staging_tag, pinned_sha, version, run_c
     validate_version(version)
     if not isinstance(local_image, str) or not local_image or "\n" in local_image:
         raise OperationFailed("invalid_local_image")
-    verify_local_image(local_image, arch, pinned_sha, version, run_command)
+    local_doc = verify_local_image(local_image, arch, pinned_sha, version, run_command)
+    local_id = local_doc["Id"]
     if lookup_ref(repo, staging_tag, run_command) is not None:
         raise OperationFailed("staging_tag_already_exists")
     ref = f"{repo}:{staging_tag}"
+    rc, output = run_command(["docker", "tag", local_image, ref])
+    if rc != 0:
+        raise OperationFailed(_registry_error(output, "staging_tag_failed"))
+    rc, output = run_command(["docker", "image", "inspect", "--format", "{{.Id}}", ref])
+    if rc != 0:
+        raise OperationFailed("staging_tag_identity_unverified")
+    tagged_id = output.strip()
+    if not DIGEST_RE.fullmatch(tagged_id):
+        raise OperationFailed("staging_tag_identity_unverified")
+    if tagged_id != local_id:
+        raise OperationFailed("staging_tag_identity_mismatch")
     rc, output = run_command(["docker", "push", ref])
     if rc != 0:
         raise OperationFailed(_registry_error(output, "staging_push_failed"))
@@ -401,7 +424,7 @@ def pull_resume_image(
     verify_local_image(remote_ref, arch, pinned_sha, version, run_command)
     rc, output = run_command(["docker", "tag", remote_ref, local_tag])
     if rc != 0:
-        raise OperationFailed("resume_tag_failed")
+        raise OperationFailed(_registry_error(output, "resume_tag_failed"))
     verify_local_image(local_tag, arch, pinned_sha, version, run_command)
     return digest
 
