@@ -49,19 +49,70 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# 1. Minimal non-root runtime checks.
-"${RUN_SAN}" "runtime-image-${ARCH}" -- \
-  docker run --rm --entrypoint /bin/sh "${LOCAL_IMAGE}" -c '
-    set -e
-    test "$(id -u)" = "65532"
-    test -x /usr/local/bin/nexus
-    test -d /app/web/dist
-    test -f /app/web/dist/index.html
-    ! command -v node >/dev/null 2>&1
-    ! command -v npm >/dev/null 2>&1
-    ! command -v cargo >/dev/null 2>&1
-    ! command -v chromium >/dev/null 2>&1
-  '
+# 1. Minimal non-root scratch runtime checks (host-side; no shell in image).
+"${RUN_SAN}" "runtime-image-${ARCH}" -- python3 - "${LOCAL_IMAGE}" "${ARCH}" "${LOG_DIR}" <<'PY'
+import json, os, stat, subprocess, sys, tarfile, tempfile
+
+image, arch, log_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+inspect = json.loads(subprocess.check_output(["docker", "image", "inspect", image], text=True))[0]
+assert inspect.get("Os") == "linux", f"unexpected os: {inspect.get('Os')}"
+assert inspect.get("Architecture") == arch, f"unexpected arch: {inspect.get('Architecture')}"
+cfg = inspect.get("Config") or {}
+assert cfg.get("User") == "65532:65532", f"unexpected user: {cfg.get('User')}"
+assert cfg.get("Entrypoint") == ["/usr/local/bin/nexus"], f"unexpected entrypoint: {cfg.get('Entrypoint')}"
+
+cid = subprocess.check_output(["docker", "create", image], text=True).strip()
+bin_path = None
+try:
+    proc = subprocess.Popen(["docker", "export", cid], stdout=subprocess.PIPE)
+    assert proc.stdout is not None
+    found_nexus = False
+    found_ca = False
+    forbidden = {
+        "bin/sh",
+        "bin/bash",
+        "usr/bin/node",
+        "usr/local/bin/node",
+        "usr/bin/npm",
+        "usr/bin/cargo",
+        "usr/bin/chromium",
+        "app/web/dist",
+        "app/web/dist/index.html",
+    }
+    with tempfile.NamedTemporaryFile(prefix=f"nexus-{arch}-", dir=log_dir, delete=False) as tmp:
+        bin_path = tmp.name
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+            for member in tf:
+                name = member.name.lstrip("./")
+                assert name not in forbidden and not name.startswith("app/web/dist/"), f"forbidden path: {name}"
+                if name == "usr/local/bin/nexus":
+                    assert member.isfile(), "nexus is not a regular file"
+                    assert member.mode & stat.S_IXUSR, "nexus is not executable"
+                    src = tf.extractfile(member)
+                    assert src is not None
+                    tmp.write(src.read())
+                    found_nexus = True
+                elif name == "etc/ssl/certs/ca-certificates.crt":
+                    assert member.isfile() and member.size > 0, "CA bundle missing or empty"
+                    found_ca = True
+    assert proc.wait() == 0, "docker export failed"
+    assert found_nexus, "missing /usr/local/bin/nexus"
+    assert found_ca, "missing /etc/ssl/certs/ca-certificates.crt"
+
+    header = subprocess.check_output(["readelf", "-h", bin_path], text=True)
+    expected_machine = "Advanced Micro Devices X86-64" if arch == "amd64" else "AArch64"
+    assert expected_machine in header, f"ELF machine mismatch for {arch}"
+    phdrs = subprocess.check_output(["readelf", "-l", bin_path], text=True)
+    assert "INTERP" not in phdrs, "binary must not have PT_INTERP dynamic interpreter"
+    dyn = subprocess.check_output(["readelf", "-d", bin_path], text=True)
+    assert "(NEEDED)" not in dyn, "binary must not have DT_NEEDED shared libraries"
+    bin_bytes = os.path.getsize(bin_path)
+    print(f"metric arch={arch} binary_bytes={bin_bytes} static_elf=true")
+finally:
+    subprocess.run(["docker", "rm", "-f", cid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if bin_path and os.path.exists(bin_path):
+        os.unlink(bin_path)
+PY
 
 umask 077
 cat > "${FRESH_ENV}" <<ENV
@@ -127,10 +178,44 @@ PY
   test \"\${tables}\" -ge 8
 "
 
+"${RUN_SAN}" "fresh-assets-${ARCH}" -- python3 - "$PORT" <<'PY'
+import re, sys, urllib.error, urllib.request
+port = sys.argv[1]
+base = f"http://127.0.0.1:{port}"
+with urllib.request.urlopen(f"{base}/", timeout=10) as r:
+    assert r.status == 200
+    html = r.read().decode("utf-8")
+assert "nexus-seo-data" in html, "missing nexus-seo-data on landing"
+m = re.search(r'src="(/static/[^"]+\.js)"', html)
+assert m, "missing /static/*.js reference in landing HTML"
+asset_url = f"{base}{m.group(1)}"
+with urllib.request.urlopen(asset_url, timeout=10) as r:
+    assert r.status == 200
+    assert "immutable" in (r.headers.get("Cache-Control") or "")
+    assert "javascript" in (r.headers.get("Content-Type") or "")
+req = urllib.request.Request(asset_url, method="HEAD")
+with urllib.request.urlopen(req, timeout=10) as r:
+    assert r.status == 200
+    assert r.read() == b""
+for bad in ["/static/missing.js", "/static/%2e%2e/index.html"]:
+    try:
+        urllib.request.urlopen(f"{base}{bad}", timeout=10)
+        raise SystemExit(1)
+    except urllib.error.HTTPError as exc:
+        assert exc.code == 404, f"expected 404 for {bad}, got {exc.code}"
+PY
+
 NEXUS_CONTAINER="$(docker compose -f "${NEXUS_DIR}/compose.yaml" --env-file "${FRESH_ENV}" -p "${FRESH_PROJECT}" ps -q nexus)"
 IMAGE_BYTES="$(docker image inspect --format '{{.Size}}' "${LOCAL_IMAGE}")"
 IDLE_MEM="$(docker stats --no-stream --format '{{.MemUsage}}' "${NEXUS_CONTAINER}" | awk '{print $1}')"
 echo "metric arch=${ARCH} image_bytes=${IMAGE_BYTES} startup_ms=${STARTUP_MS} idle_mem=${IDLE_MEM}"
+
+"${RUN_SAN}" "fresh-sigterm-${ARCH}" -- bash -c "
+  set -e
+  docker stop --time 10 '${NEXUS_CONTAINER}' >/dev/null
+  code=\"\$(docker inspect --format '{{.State.ExitCode}}' '${NEXUS_CONTAINER}')\"
+  test \"\${code}\" = '0'
+"
 
 "${RUN_SAN}" "fresh-down-${ARCH}" -- \
   docker compose -f "${NEXUS_DIR}/compose.yaml" --env-file "${FRESH_ENV}" -p "${FRESH_PROJECT}" down -v --remove-orphans
